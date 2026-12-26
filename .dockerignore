@@ -1,0 +1,11 @@
+.env
+.git
+.gitignore
+__pycache__
+*.pyc
+backups
+Instances
+docs
+verify_all.ps1
+verify_all_report.txt
+.codex

@@ -1,0 +1,17 @@
+.env
+.env.local
+.env.*.local
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+venv/
+Instances/*.db
+backups/
+static/uploads/
+*.bak
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,8 @@
+services:
+  sim-app:
+    environment:
+      FLASK_ENV: development
+    volumes:
+      - ./app:/app/app
+      - ./templates:/app/templates
+      - ./static:/app/static
