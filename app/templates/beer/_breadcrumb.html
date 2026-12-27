@@ -1,0 +1,16 @@
+{# Minimal breadcrumb macro reused by Beer Game pages. #}
+{% macro render_breadcrumb(items) %}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb mb-3 flex-wrap">
+    {% for item in items %}
+      {% if loop.last %}
+        <li class="breadcrumb-item active" aria-current="page">{{ item.label }}</li>
+      {% elif item.href %}
+        <li class="breadcrumb-item"><a href="{{ item.href }}">{{ item.label }}</a></li>
+      {% else %}
+        <li class="breadcrumb-item">{{ item.label }}</li>
+      {% endif %}
+    {% endfor %}
+  </ol>
+</nav>
+{% endmacro %}

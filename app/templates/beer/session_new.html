@@ -1,0 +1,84 @@
+{% extends 'beer/base.html' %}
+{% from 'beer/_breadcrumb.html' import render_breadcrumb %}
+
+{% block title %}{{ get_translation('sim.beer.actions.new_session', beer_fallbacks['sim.beer.actions.new_session']) }} — {{ get_translation('sim.beer.title', beer_fallbacks['sim.beer.title']) }}{% endblock %}
+
+{% block breadcrumbs %}
+{{ render_breadcrumb([
+  {'label': get_translation('sim.beer.title', beer_fallbacks['sim.beer.title']), 'href': url_for('beer_game.sessions_list')},
+  {'label': get_translation('sim.beer.actions.new_session', beer_fallbacks['sim.beer.actions.new_session'])}
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+  <div class="col-12 col-lg-8 col-xl-7">
+    <div class="card border-0 shadow-sm">
+      <div class="card-body p-4">
+        <h1 class="h4 mb-3">{{ get_translation('sim.beer.actions.new_session', beer_fallbacks['sim.beer.actions.new_session']) }}</h1>
+
+        {% if error %}
+        <div class="alert alert-danger" role="alert">{{ error }}</div>
+        {% endif %}
+
+        <form method="post" action="{{ url_for('beer_game.session_new') }}" id="new-session-form">
+          <input type="hidden" name="game_def_code" value="{{ default_game_def_code }}">
+
+          <div class="mb-3">
+            <label class="form-label" for="scenario_code">
+              {{ get_translation('sim.beer.form.scenario', beer_fallbacks['sim.beer.form.scenario']) }}
+            </label>
+            <select class="form-select" id="scenario_code" name="scenario_code" required>
+              <option value="" {% if not form_data.scenario_code %}selected{% endif %} disabled>
+                {{ get_translation('sim.beer.form.select_scenario', beer_fallbacks['sim.beer.form.select_scenario']) }}
+              </option>
+              {% for scenario in scenarios %}
+              <option value="{{ scenario.code }}" {% if form_data.scenario_code == scenario.code %}selected{% endif %}>
+                {{ scenario.name_fa if lang == 'fa' else scenario.name_en }} ({{ scenario.code }})
+              </option>
+              {% endfor %}
+            </select>
+            {% if not scenarios %}
+            <div class="form-text text-warning">{{ get_translation('sim.beer.form.no_scenarios', beer_fallbacks['sim.beer.form.no_scenarios']) }}</div>
+            {% endif %}
+          </div>
+
+          <div class="mb-3">
+            <label class="form-label" for="teams_count">
+              {{ get_translation('sim.beer.form.teams_count', beer_fallbacks['sim.beer.form.teams_count']) }}
+            </label>
+            <input type="number" class="form-control" id="teams_count" name="teams_count"
+                   min="1" max="5" step="1" value="{{ form_data.teams_count or '2' }}" required>
+          </div>
+
+          <div class="row g-3 mb-3">
+            <div class="col-12 col-md-6">
+              <label class="form-label" for="name_en">
+                {{ get_translation('sim.beer.form.name_en', beer_fallbacks['sim.beer.form.name_en']) }}
+              </label>
+              <input type="text" class="form-control" id="name_en" name="name_en"
+                     value="{{ form_data.name_en }}" maxlength="200">
+            </div>
+            <div class="col-12 col-md-6">
+              <label class="form-label" for="name_fa">
+                {{ get_translation('sim.beer.form.name_fa', beer_fallbacks['sim.beer.form.name_fa']) }}
+              </label>
+              <input type="text" class="form-control" id="name_fa" name="name_fa"
+                     value="{{ form_data.name_fa }}" maxlength="200" dir="rtl">
+            </div>
+          </div>
+
+          <div class="d-flex justify-content-end gap-2">
+            <a class="btn btn-outline-secondary" href="{{ url_for('beer_game.sessions_list') }}">
+              {{ get_translation('sim.beer.actions.back', beer_fallbacks['sim.beer.actions.back']) }}
+            </a>
+            <button type="submit" class="btn btn-primary">
+              {{ get_translation('sim.beer.actions.create_session', beer_fallbacks['sim.beer.actions.create_session']) }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

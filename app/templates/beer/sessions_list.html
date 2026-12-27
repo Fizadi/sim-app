@@ -1,0 +1,74 @@
+{% extends 'beer/base.html' %}
+{% from 'beer/_breadcrumb.html' import render_breadcrumb %}
+
+{% block title %}{{ get_translation('sim.beer.sessions.title', beer_fallbacks['sim.beer.sessions.title']) }} — {{ get_translation('sim.beer.title', beer_fallbacks['sim.beer.title']) }}{% endblock %}
+
+{% block breadcrumbs %}
+{{ render_breadcrumb([
+  {'label': get_translation('sim.beer.title', beer_fallbacks['sim.beer.title'])},
+  {'label': get_translation('sim.beer.sessions.title', beer_fallbacks['sim.beer.sessions.title'])}
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+  <div>
+    <h1 class="h3 mb-1">{{ get_translation('sim.beer.sessions.title', beer_fallbacks['sim.beer.sessions.title']) }}</h1>
+    <p class="text-muted mb-0 small">{{ get_translation('sim.beer.subtitle', beer_fallbacks['sim.beer.subtitle']) }}</p>
+  </div>
+  <a class="btn btn-primary" href="{{ url_for('beer_game.session_new') }}">
+    {{ get_translation('sim.beer.actions.new_session', beer_fallbacks['sim.beer.actions.new_session']) }}
+  </a>
+</div>
+
+{% if sessions %}
+<div class="row row-cols-1 row-cols-md-2 row-cols-xl-3 g-3" id="sessions-list">
+  {% for card in sessions %}
+  {% set status_key = (card.status or 'Draft')|lower %}
+  {% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else 'bg-primary') %}
+  <div class="col">
+    <article class="card session-card h-100 border-0 shadow-sm">
+      <div class="card-body">
+        <div class="d-flex align-items-start justify-content-between gap-2">
+          <div>
+            <h2 class="h5 card-title mb-1">{{ card.name }}</h2>
+            {% if card.name_fa and card.name_en and card.name_fa != card.name_en %}
+            <div class="small text-muted">{{ card.name_fa if lang == 'fa' else card.name_en }}</div>
+            {% endif %}
+          </div>
+          <span class="badge {{ badge_class }}" data-status-badge>
+            {{ get_translation('sim.beer.status.' ~ status_key, beer_fallbacks.get('sim.beer.status.' ~ status_key, card.status)) }}
+          </span>
+        </div>
+
+        <div class="row row-cols-3 g-2 text-center">
+          <div class="col">
+            <div class="small text-muted">{{ get_translation('sim.beer.kpi.teams', beer_fallbacks['sim.beer.kpi.teams']) }}</div>
+            <div class="fw-semibold">{{ card.teams_count }}</div>
+          </div>
+          <div class="col">
+            <div class="small text-muted">{{ get_translation('sim.beer.sessions.rounds_played', beer_fallbacks['sim.beer.sessions.rounds_played']) }}</div>
+            <div class="fw-semibold">{{ card.rounds_played }}</div>
+          </div>
+          <div class="col">
+            <div class="small text-muted">{{ get_translation('sim.beer.sessions.best_team', beer_fallbacks['sim.beer.sessions.best_team']) }}</div>
+            <div class="fw-semibold text-truncate" title="{{ card.best_team or '' }}">{{ card.best_team or '—' }}</div>
+          </div>
+        </div>
+
+        <div class="mt-auto d-flex justify-content-end">
+          <a class="btn btn-outline-primary btn-sm" href="{{ url_for('beer_game.session_dashboard', session_id=card.session_id) }}">
+            {{ get_translation('sim.beer.actions.open_dashboard', beer_fallbacks['sim.beer.actions.open_dashboard']) }}
+          </a>
+        </div>
+      </div>
+    </article>
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="alert alert-info" role="status">
+  {{ get_translation('sim.beer.sessions.empty', beer_fallbacks['sim.beer.sessions.empty']) }}
+</div>
+{% endif %}
+{% endblock %}
