@@ -15,3 +15,5 @@ static/uploads/
 Thumbs.db
 .vscode/
 .idea/
+.pytest_cache/
+tests/__pycache__/
