@@ -124,20 +124,72 @@ def _normalize_scenario(scenario_config: dict | None) -> dict:
     if not isinstance(supply_cfg, dict):
         supply_cfg = {}
 
-    lead_time = _integer(
+    ship_lead_time = _integer(
         _pick(
             scenario_config,
-            ("lead_time", "lead_time_rounds", "shipping_delay", "supply_lead_time"),
+            (
+                "shipLeadTime",
+                "ship_lead_time",
+                "shipping_lead_time",
+                "shipping_delay",
+                "supply_lead_time",
+                "lead_time",
+                "lead_time_rounds",
+            ),
             _pick(
                 supply_cfg,
-                ("lead_time", "lead_time_rounds", "shipping_delay"),
-                _pick(demand_cfg, ("lead_time",), 2),
+                (
+                    "shipLeadTime",
+                    "ship_lead_time",
+                    "shipping_lead_time",
+                    "shipping_delay",
+                    "lead_time",
+                    "lead_time_rounds",
+                ),
+                _pick(
+                    demand_cfg,
+                    ("shipLeadTime", "ship_lead_time", "lead_time"),
+                    2,
+                ),
             ),
         ),
         2,
     )
-    if lead_time < 1:
-        lead_time = 1
+    if ship_lead_time < 1:
+        ship_lead_time = 1
+
+    # Legacy scenarios only define one ``lead_time`` (the shipping delay) and
+    # keep the historic one-round order delay. MIT-style scenarios can set the
+    # order and shipping delays independently via ``orderLeadTime`` /
+    # ``shipLeadTime`` (or snake_case aliases).
+    order_lead_time = _integer(
+        _pick(
+            scenario_config,
+            (
+                "orderLeadTime",
+                "order_lead_time",
+                "order_delay",
+                "order_delay_rounds",
+            ),
+            _pick(
+                supply_cfg,
+                (
+                    "orderLeadTime",
+                    "order_lead_time",
+                    "order_delay",
+                    "order_delay_rounds",
+                ),
+                _pick(
+                    demand_cfg,
+                    ("orderLeadTime", "order_lead_time"),
+                    1,
+                ),
+            ),
+        ),
+        1,
+    )
+    if order_lead_time < 1:
+        order_lead_time = 1
 
     base_demand = _number(
         _pick(
@@ -153,6 +205,17 @@ def _normalize_scenario(scenario_config: dict | None) -> dict:
     )
     if base_demand < 0:
         base_demand = 0
+
+    rounds = _integer(
+        _pick(
+            scenario_config,
+            ("rounds", "total_rounds", "horizon", "weeks"),
+            _pick(demand_cfg, ("rounds", "horizon"), 36),
+        ),
+        36,
+    )
+    if rounds < 1:
+        rounds = 1
 
     # ---- Shock event (base + one shock) ----
     shock_cfg: Any = _pick(scenario_config, ("shock", "shock_event", "demand_shock"))
@@ -174,18 +237,27 @@ def _normalize_scenario(scenario_config: dict | None) -> dict:
 
     shock_round_raw = _pick(
         shock_from_dict,
-        ("round", "start_round", "shock_round", "round_no", "week", "at_round"),
+        (
+            "round",
+            "start_round",
+            "shock_round",
+            "shockRound",
+            "round_no",
+            "week",
+            "at_round",
+        ),
         _pick(
             scenario_config,
             (
                 "shock_round",
+                "shockRound",
                 "shock_start_round",
                 "demand_shock_round",
                 "shock_at_round",
             ),
             _pick(
                 demand_cfg,
-                ("shock_round", "shock_start_round"),
+                ("shock_round", "shockRound", "shock_start_round"),
                 _pick(initial_cfg, ("shock_round",), None),
             ),
         ),
@@ -195,6 +267,15 @@ def _normalize_scenario(scenario_config: dict | None) -> dict:
         shock_round = _integer(shock_round_raw, 0)
         if shock_round < 1:
             shock_round = None
+
+    shock_units_raw = _pick(
+        shock_from_dict,
+        ("shockUnits", "shock_units", "units", "level", "demand_level", "target"),
+    )
+    if shock_units_raw is None:
+        shock_units_raw = _pick(scenario_config, ("shock_units", "shockUnits"))
+    if shock_units_raw is None:
+        shock_units_raw = _pick(demand_cfg, ("shock_units", "shockUnits"))
 
     amount_keys = (
         "amount",
@@ -225,42 +306,63 @@ def _normalize_scenario(scenario_config: dict | None) -> dict:
                 0,
             ),
         )
-    shock_amount = _number(shock_amount_raw, 0)
+    if shock_units_raw is not None:
+        # Absolute demand level reached at the shock round (MIT style:
+        # demand steps from base 4 to 8 at round 5).
+        shock_units = _number(shock_units_raw, base_demand)
+        shock_amount = max(0, shock_units - base_demand)
+    else:
+        shock_amount = _number(shock_amount_raw, 0)
     if shock_amount < 0:
         shock_amount = 0
 
     multiplier_raw = _pick(
         shock_from_dict,
         ("multiplier", "shock_multiplier"),
-        _pick(scenario_config, ("shock_multiplier",), _pick(demand_cfg, ("shock_multiplier",), None)),
+        _pick(
+            scenario_config,
+            ("shock_multiplier",),
+            _pick(demand_cfg, ("shock_multiplier",), None),
+        ),
     )
     if multiplier_raw is not None:
         shock_multiplier = _number(multiplier_raw, 1)
         if shock_multiplier > 1:
             shock_amount = max(shock_amount, base_demand * (shock_multiplier - 1))
 
-    shock_duration = _integer(
-        _pick(
-            shock_from_dict,
-            ("duration", "rounds", "length", "duration_rounds"),
-            _pick(
-                scenario_config,
-                ("shock_duration", "shock_rounds"),
-                _pick(demand_cfg, ("shock_duration",), 1),
-            ),
-        ),
-        1,
+    explicit_duration_raw = _pick(
+        shock_from_dict,
+        ("duration", "rounds", "length", "duration_rounds"),
     )
+    if explicit_duration_raw is None:
+        explicit_duration_raw = _pick(
+            scenario_config,
+            ("shock_duration", "shock_rounds"),
+            _pick(demand_cfg, ("shock_duration",), None),
+        )
+    if explicit_duration_raw is not None:
+        shock_duration = _integer(explicit_duration_raw, 1)
+    elif shock_units_raw is not None and shock_round is not None:
+        # An absolute demand step persists for the rest of the session.
+        shock_duration = max(1, rounds - shock_round + 1)
+    else:
+        shock_duration = 1
     if shock_duration < 1:
         shock_duration = 1
 
     holding_cost = _number(
         _pick(
             scenario_config,
-            ("holding_cost", "holding", "unit_holding_cost"),
+            ("holding_cost", "holdingCost", "holding", "unit_holding_cost"),
             _pick(
                 costs_cfg,
-                ("holding_cost", "holding", "unit_holding_cost", "per_unit"),
+                (
+                    "holding_cost",
+                    "holdingCost",
+                    "holding",
+                    "unit_holding_cost",
+                    "per_unit",
+                ),
                 0.5,
             ),
         ),
@@ -272,11 +374,18 @@ def _normalize_scenario(scenario_config: dict | None) -> dict:
     backlog_cost = _number(
         _pick(
             scenario_config,
-            ("backlog_cost", "backorder_cost", "shortage_cost", "backlog"),
+            (
+                "backlog_cost",
+                "backlogCost",
+                "backorder_cost",
+                "shortage_cost",
+                "backlog",
+            ),
             _pick(
                 costs_cfg,
                 (
                     "backlog_cost",
+                    "backlogCost",
                     "backorder_cost",
                     "shortage_cost",
                     "backlog",
@@ -336,20 +445,11 @@ def _normalize_scenario(scenario_config: dict | None) -> dict:
         ),
     )
 
-    rounds = _integer(
-        _pick(
-            scenario_config,
-            ("rounds", "total_rounds", "horizon", "weeks"),
-            _pick(demand_cfg, ("rounds", "horizon"), 36),
-        ),
-        36,
-    )
-    if rounds < 1:
-        rounds = 1
-
     return {
         "rounds": rounds,
-        "lead_time": lead_time,
+        "lead_time": ship_lead_time,
+        "order_lead_time": order_lead_time,
+        "ship_lead_time": ship_lead_time,
         "base_demand": base_demand,
         "shock": {
             "round": shock_round,
@@ -362,6 +462,11 @@ def _normalize_scenario(scenario_config: dict | None) -> dict:
         "initial_backlog": initial_backlog,
         "initial_pipeline": initial_pipeline,
     }
+
+
+def normalize_scenario(scenario_config: dict | None) -> dict:
+    """Public wrapper returning the canonical scenario configuration."""
+    return _normalize_scenario(scenario_config)
 
 
 def _pipeline_for_role(
@@ -440,14 +545,15 @@ def init_state(scenario_config: dict) -> dict:
         no pending decisions. The input dict is not mutated.
     """
     scenario = _normalize_scenario(copy.deepcopy(scenario_config))
-    lead_time = scenario["lead_time"]
+    ship_lead_time = scenario.get("ship_lead_time", scenario["lead_time"])
+    order_lead_time = scenario.get("order_lead_time", 1)
     starting_pipeline = scenario["initial_pipeline"]
     default_slot = scenario["base_demand"]
 
     roles: dict[str, dict] = {}
     for role in ROLES:
         pipeline = _pipeline_for_role(
-            starting_pipeline, role, lead_time, default_slot
+            starting_pipeline, role, ship_lead_time, default_slot
         )
         roles[role] = {
             "inventory": scenario["initial_inventory"],
@@ -469,6 +575,9 @@ def init_state(scenario_config: dict) -> dict:
         "decisions": {},
         "orders_placed": {role: 0 for role in ROLES},
         "order_history": {role: [] for role in ROLES},
+        "order_pipeline": {
+            role: [0] * order_lead_time for role in ROLES
+        },
         "demand_history": [],
         "history": [],
         "costs_by_round": [],
@@ -527,19 +636,43 @@ def compute_round(state: dict, round_no: int) -> tuple[dict, dict]:
 
     new_state = copy.deepcopy(state)
     scenario = new_state["scenario"]
-    lead_time = int(scenario["lead_time"])
+    lead_time = int(scenario.get("ship_lead_time", scenario.get("lead_time", 2)))
+    order_lead_time = int(scenario.get("order_lead_time", 1))
     roles_state = new_state["roles"]
 
     customer_demand = _customer_demand(scenario, round_no)
     previous_orders = dict(new_state.get("orders_placed") or {})
 
-    # Downstream demand seen by each role this round.
-    demands: dict[str, int | float] = {
+    # ---- 0. Advance orders in transit (order delay) ----
+    order_pipeline_raw = new_state.get("order_pipeline")
+    orders_due: dict[str, int | float] = {
         "Retailer": customer_demand,
-        "Wholesaler": previous_orders.get("Retailer", 0),
-        "Distributor": previous_orders.get("Wholesaler", 0),
-        "Factory": previous_orders.get("Distributor", 0),
+        "Wholesaler": 0,
+        "Distributor": 0,
+        "Factory": 0,
     }
+    advanced_order_pipeline: dict[str, list] = {}
+    for recipient in ("Wholesaler", "Distributor", "Factory"):
+        source = _DOWNSTREAM[recipient]
+        if isinstance(order_pipeline_raw, dict):
+            pipeline = list(order_pipeline_raw.get(recipient) or [])
+            if len(pipeline) < order_lead_time:
+                pipeline.extend([0] * (order_lead_time - len(pipeline)))
+            elif len(pipeline) > order_lead_time:
+                pipeline = pipeline[:order_lead_time]
+            due = pipeline.pop(0) if pipeline else 0
+            pipeline.append(0)
+        else:
+            # States saved before the two-delay extension only tracked the
+            # previous round's orders (order delay = 1).
+            due = previous_orders.get(source, 0)
+            pipeline = [0] * order_lead_time
+        orders_due[recipient] = due
+        advanced_order_pipeline[recipient] = pipeline
+    new_state["order_pipeline"] = advanced_order_pipeline
+
+    # Downstream demand seen by each role this round.
+    demands: dict[str, int | float] = dict(orders_due)
 
     # ---- 1. Receive inflow ----
     inflows: dict[str, int | float] = {}
@@ -596,6 +729,11 @@ def compute_round(state: dict, round_no: int) -> tuple[dict, dict]:
     # ---- 3. Place upstream orders ----
     decisions = dict(new_state.get("decisions") or {})
     orders_placed: dict[str, int] = {}
+    updated_order_pipeline = {
+        role: list(pipeline)
+        for role, pipeline in (new_state.get("order_pipeline") or {}).items()
+        if not str(role).startswith("__due__")
+    }
     for role in ROLES:
         raw_qty = decisions.get(role, 0)
         order_qty = _normalize_order_qty(raw_qty)
@@ -607,14 +745,25 @@ def compute_round(state: dict, round_no: int) -> tuple[dict, dict]:
         )
         orders_placed[role] = order_qty
 
+        upstream = _UPSTREAM[role]
+        if upstream is not None:
+            pipeline = list(updated_order_pipeline.get(upstream) or [])
+            if len(pipeline) < order_lead_time:
+                pipeline.extend([0] * (order_lead_time - len(pipeline)))
+            elif len(pipeline) > order_lead_time:
+                pipeline = pipeline[:order_lead_time]
+            pipeline[-1] += order_qty
+            updated_order_pipeline[upstream] = pipeline
+
         if role == "Factory":
-            # Factory orders enter its own production pipeline (lead-time delay).
+            # Factory orders enter its own production pipeline (shipping delay).
             pipeline = list(role_state.get("pipeline") or [])
             if len(pipeline) < lead_time:
                 pipeline.extend([0] * (lead_time - len(pipeline)))
             pipeline[-1] += order_qty
             role_state["pipeline"] = pipeline
 
+    new_state["order_pipeline"] = updated_order_pipeline
     new_state["orders_placed"] = orders_placed
     new_state["decisions"] = {}
     new_state["round"] = round_no

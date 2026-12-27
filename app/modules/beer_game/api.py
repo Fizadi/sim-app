@@ -88,12 +88,131 @@ def _session_response(session_data, extra=None, status=200):
             'round',
             'teams',
             'total_rounds',
+            'require_all_teams',
+            'role_rotation',
+            'shock',
+            'participant',
         ):
             if key in session_data:
                 body[key] = session_data[key]
     if extra:
         body.update(extra)
     return jsonify(body), status
+
+
+def _access_context(session_id, tenant_id):
+    """Return ``(summary, is_facilitator, membership)`` for the caller."""
+    summary = game_service.get_session(session_id, tenant_id=tenant_id)
+    user_id = _current_user_id()
+    is_fac = game_service.is_facilitator(summary, tenant_id, user_id)
+    membership = None
+    if not is_fac:
+        membership = game_service.get_team_membership(
+            session_id, user_id, tenant_id=tenant_id
+        )
+    return summary, is_fac, membership
+
+
+def _facilitator_gate(session_id, tenant_id):
+    summary = game_service.get_session(session_id, tenant_id=tenant_id)
+    if not game_service.is_facilitator(
+        summary, tenant_id, _current_user_id()
+    ):
+        return summary, _error_response('facilitator_only', 403)
+    return summary, None
+
+
+def _limited_participant_chart(chart_data, membership):
+    """Filter chart data to the participant's own team and role."""
+    if not membership:
+        return {
+            'session_id': chart_data.get('session_id'),
+            'rounds': [],
+            'labels': [],
+            'datasets': [],
+            'teams': [],
+            'order_demand': {},
+            'bullwhip': {'roles': [], 'teams': {}},
+        }
+    team_id = str(membership.get('team_id') or '')
+    role_lookup = {
+        role.lower(): role for role in ('Retailer', 'Wholesaler',
+                                        'Distributor', 'Factory')
+    }
+    own_role = role_lookup.get(
+        str(membership.get('role_in_team') or '').strip().lower()
+    )
+
+    def _limit_orders(entry):
+        restricted = dict(entry or {})
+        orders_by_role = entry.get('orders_by_role') or {}
+        series = []
+        if own_role:
+            for key, value in orders_by_role.items():
+                if str(key).lower() == own_role.lower():
+                    series = list(value or [])
+                    break
+        restricted['orders_by_role'] = {own_role: series} if own_role else {}
+        restricted['orders'] = series
+        if 'bullwhip_ratio' in restricted:
+            ratios = entry.get('bullwhip_ratio') or {}
+            restricted['bullwhip_ratio'] = (
+                {own_role: ratios.get(own_role, 0.0)}
+                if own_role else {}
+            )
+        if 'ratios' in restricted:
+            ratios = entry.get('ratios') or {}
+            restricted['ratios'] = (
+                {own_role: ratios.get(own_role, 0.0)}
+                if own_role else {}
+            )
+        if 'variances' in restricted:
+            variances = entry.get('variances') or {}
+            restricted['variances'] = (
+                {own_role: variances.get(own_role, 0.0)}
+                if own_role else {}
+            )
+        return restricted
+
+    datasets = [
+        _limit_orders(dataset)
+        for dataset in (chart_data.get('datasets') or [])
+        if str(dataset.get('team_id')) == team_id
+    ]
+    teams = [
+        team for team in (chart_data.get('teams') or [])
+        if str(team.get('team_id')) == team_id
+    ]
+    order_demand_source = chart_data.get('order_demand') or {}
+    order_demand = {}
+    if team_id in order_demand_source:
+        order_demand[team_id] = _limit_orders(
+            order_demand_source[team_id]
+        )
+    else:
+        for key, value in order_demand_source.items():
+            if str(key) == team_id:
+                order_demand[team_id] = _limit_orders(value)
+    bullwhip_source = chart_data.get('bullwhip') or {}
+    bullwhip_teams_source = bullwhip_source.get('teams') or {}
+    own_bullwhip = None
+    for key, value in bullwhip_teams_source.items():
+        if str(key) == team_id:
+            own_bullwhip = _limit_orders(value)
+            break
+    bullwhip = {
+        'roles': [own_role] if own_role else [],
+        'teams': {team_id: own_bullwhip} if own_bullwhip else {},
+    }
+    return {
+        'session_id': chart_data.get('session_id'),
+        'rounds': chart_data.get('rounds') or [],
+        'labels': chart_data.get('labels') or [],
+        'datasets': datasets,
+        'teams': teams,
+        'order_demand': order_demand,
+        'bullwhip': bullwhip,
+    }
 
 
 def auth_required(view):
@@ -221,7 +340,25 @@ def create_session():
 @handle_service_errors
 def get_session(session_id):
     tenant_id = _current_tenant_id()
-    summary = game_service.get_session(session_id, tenant_id=tenant_id)
+    summary, is_fac, membership = _access_context(session_id, tenant_id)
+    if not is_fac:
+        filtered = dict(summary)
+        if membership:
+            own_team_id = str(membership.get('team_id') or '')
+            filtered['teams'] = [
+                team for team in (summary.get('teams') or [])
+                if str(team.get('team_id')) == own_team_id
+            ]
+            filtered['participant'] = {
+                'team_id': own_team_id,
+                'team_name': membership.get('team_name'),
+                'role_in_team': membership.get('role_in_team'),
+                'member_id': membership.get('member_id'),
+            }
+        else:
+            filtered['teams'] = []
+            filtered['participant'] = None
+        summary = filtered
     return _session_response(summary)
 
 
@@ -306,10 +443,26 @@ def submit_decision(session_id, round_no):
         return _error_response('invalid_payload', 400)
 
     team_id = payload.get('team_id') or payload.get('teamId')
+    tenant_id = _current_tenant_id()
+    summary = game_service.get_session(session_id, tenant_id=tenant_id)
+    is_fac = game_service.is_facilitator(
+        summary, tenant_id, _current_user_id()
+    )
+    membership = None
+    if not is_fac:
+        membership = game_service.get_team_membership(
+            session_id, _current_user_id(), tenant_id=tenant_id
+        )
+        if membership is None:
+            return _error_response('participant_membership_required', 403)
+        if not team_id:
+            team_id = membership.get('team_id')
     if not team_id:
         return _error_response('team_id_required', 400)
 
     role = payload.get('role')
+    if not role and membership is not None:
+        role = membership.get('role_in_team')
     order_qty = payload.get(
         'order_qty', payload.get('orderQty', payload.get('quantity'))
     )
@@ -319,7 +472,15 @@ def submit_decision(session_id, round_no):
     if member_id is None:
         member_id = _current_user_id()
 
-    tenant_id = _current_tenant_id()
+    if membership is not None:
+        if str(membership.get('team_id')) != str(team_id):
+            return _error_response('team_mismatch', 403)
+        own_role = str(membership.get('role_in_team') or '').strip().lower()
+        requested_role = str(role or '').strip().lower()
+        if own_role and requested_role != own_role:
+            return _error_response('role_mismatch', 403)
+        member_id = membership.get('member_id') or member_id
+
     decision = game_service.submit_decision(
         session_id=session_id,
         round_no=round_no,
@@ -355,18 +516,31 @@ def submit_decision(session_id, round_no):
 @handle_service_errors
 def compute_round(session_id, round_no):
     tenant_id = _current_tenant_id()
-    summary = game_service.get_session(session_id, tenant_id=tenant_id)
-    facilitator_id = summary.get('facilitator_id')
-    current_user_id = _current_user_id()
-    if tenant_id != 0 and (
-        facilitator_id is None
-        or current_user_id is None
-        or str(facilitator_id) != str(current_user_id)
-    ):
-        return _error_response('facilitator_only', 403)
+    summary, error = _facilitator_gate(session_id, tenant_id)
+    if error is not None:
+        return error
+    payload = _json_payload() or {}
+    force = bool(payload.get('force')) or str(
+        request.args.get('force') or ''
+    ).strip().lower() in ('1', 'true', 'yes')
+    return _compute_round_payload(
+        session_id, round_no, tenant_id, summary, force
+    )
 
+
+def _compute_round_payload(session_id, round_no, tenant_id, summary, force):
+    if not force:
+        readiness = game_service.get_round_readiness(
+            session_id, round_no, tenant_id=tenant_id
+        )
+        if readiness['require_all_teams'] and not readiness['ready']:
+            return jsonify({
+                'ok': False,
+                'error': 'not_all_teams_submitted',
+                'readiness': readiness,
+            }), 409
     per_team_costs = game_service.compute_round(
-        session_id, round_no, tenant_id=tenant_id
+        session_id, round_no, tenant_id=tenant_id, force=force
     )
     updated = game_service.get_session(session_id, tenant_id=tenant_id)
     return jsonify({
@@ -381,14 +555,115 @@ def compute_round(session_id, round_no):
     }), 200
 
 
+@beer_game_api_bp.route(
+    '/sessions/<session_id>/compute-round', methods=['POST']
+)
+@auth_required
+@handle_service_errors
+def compute_current_round(session_id):
+    """Facilitator endpoint: compute the current round (or body.round)."""
+    tenant_id = _current_tenant_id()
+    summary, error = _facilitator_gate(session_id, tenant_id)
+    if error is not None:
+        return error
+    payload = _json_payload() or {}
+    round_no = payload.get('round') or payload.get('round_no')
+    if round_no is None:
+        round_no = summary.get('current_round') or 0
+    try:
+        round_no = int(round_no)
+    except (TypeError, ValueError):
+        return _error_response('invalid_round_no', 400)
+    if round_no < 1:
+        return _error_response('invalid_round_no', 400)
+    force = bool(payload.get('force')) or str(
+        request.args.get('force') or ''
+    ).strip().lower() in ('1', 'true', 'yes')
+    return _compute_round_payload(
+        session_id, round_no, tenant_id, summary, force
+    )
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/shock', methods=['POST'])
+@auth_required
+@handle_service_errors
+def inject_shock(session_id):
+    tenant_id = _current_tenant_id()
+    _, error = _facilitator_gate(session_id, tenant_id)
+    if error is not None:
+        return error
+    payload = _json_payload()
+    if payload is None:
+        return _error_response('invalid_payload', 400)
+    if 'units' not in payload or payload.get('units') is None:
+        return _error_response('shock_units_required', 400)
+    round_no = payload.get('round', payload.get('round_no'))
+    summary = game_service.inject_shock(
+        session_id,
+        round_no=round_no,
+        units=payload.get('units'),
+        tenant_id=tenant_id,
+    )
+    return _session_response(
+        summary,
+        extra={'shock': summary.get('shock')},
+    )
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/pause', methods=['POST'])
+@auth_required
+@handle_service_errors
+def pause_session(session_id):
+    tenant_id = _current_tenant_id()
+    _, error = _facilitator_gate(session_id, tenant_id)
+    if error is not None:
+        return error
+    summary = game_service.pause_session(session_id, tenant_id=tenant_id)
+    return _session_response(summary)
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/resume', methods=['POST'])
+@auth_required
+@handle_service_errors
+def resume_session(session_id):
+    tenant_id = _current_tenant_id()
+    _, error = _facilitator_gate(session_id, tenant_id)
+    if error is not None:
+        return error
+    summary = game_service.resume_session(session_id, tenant_id=tenant_id)
+    return _session_response(summary)
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/end', methods=['POST'])
+@auth_required
+@handle_service_errors
+def end_session(session_id):
+    tenant_id = _current_tenant_id()
+    _, error = _facilitator_gate(session_id, tenant_id)
+    if error is not None:
+        return error
+    summary = game_service.end_session(session_id, tenant_id=tenant_id)
+    return _session_response(summary)
+
+
 @beer_game_api_bp.route('/sessions/<session_id>/leaderboard', methods=['GET'])
 @auth_required
 @handle_service_errors
 def get_leaderboard(session_id):
     tenant_id = _current_tenant_id()
+    _, is_fac, membership = _access_context(session_id, tenant_id)
     leaderboard = game_service.get_leaderboard(
         session_id, tenant_id=tenant_id
     )
+    if not is_fac:
+        if membership:
+            own_team = str(membership.get('team_id') or '')
+            leaderboard = [
+                row for row in leaderboard
+                if str(row.get('team_id')) == own_team
+            ]
+        else:
+            leaderboard = []
     return jsonify({'ok': True, 'leaderboard': leaderboard}), 200
 
 
@@ -397,8 +672,11 @@ def get_leaderboard(session_id):
 @handle_service_errors
 def get_chart_data(session_id):
     tenant_id = _current_tenant_id()
+    _, is_fac, membership = _access_context(session_id, tenant_id)
     chart_data = game_service.get_round_chart_data(
         session_id, tenant_id=tenant_id
     )
+    if not is_fac:
+        chart_data = _limited_participant_chart(chart_data, membership)
     body = {'ok': True, **chart_data, 'chart_data': chart_data}
     return jsonify(body), 200

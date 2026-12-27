@@ -12,7 +12,7 @@
 
 {% block content %}
 {% set status_key = (status or 'Draft')|lower %}
-{% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else 'bg-primary') %}
+{% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else ('bg-warning text-dark' if status_key == 'paused' else 'bg-primary')) %}
 {% set next_key = 'sim.beer.dashboard.next_round_indicator' %}
 {% set next_pattern = get_translation(next_key, beer_fallbacks[next_key]) %}
 {% set next_text = next_pattern.replace('{round}', current_round|string).replace('{total}', (total_rounds or 0)|string) %}
@@ -51,6 +51,18 @@
       </button>
       <button type="button" class="btn btn-success" id="btn-compute-round" {% if status_key != 'running' %}disabled{% endif %}>
         <span id="compute-round-label">{{ compute_label }}{% if status_key == 'running' and next_round_number %} {{ next_round_number }}{% endif %}</span>
+      </button>
+      <button type="button" class="btn btn-warning {% if status_key != 'running' %}d-none{% endif %}" id="btn-pause-session">
+        {{ get_translation('sim.beer.actions.pause_session', beer_fallbacks['sim.beer.actions.pause_session']) }}
+      </button>
+      <button type="button" class="btn btn-success {% if status_key != 'paused' %}d-none{% endif %}" id="btn-resume-session">
+        {{ get_translation('sim.beer.actions.resume_session', beer_fallbacks['sim.beer.actions.resume_session']) }}
+      </button>
+      <button type="button" class="btn btn-outline-danger {% if status_key not in ('running', 'paused') %}d-none{% endif %}" id="btn-open-shock">
+        {{ get_translation('sim.beer.actions.inject_shock', beer_fallbacks['sim.beer.actions.inject_shock']) }}
+      </button>
+      <button type="button" class="btn btn-outline-secondary {% if status_key not in ('running', 'paused') %}d-none{% endif %}" id="btn-end-session">
+        {{ get_translation('sim.beer.actions.end_session', beer_fallbacks['sim.beer.actions.end_session']) }}
       </button>
       <button type="button" class="btn btn-outline-primary" id="btn-open-add-team">
         {{ get_translation('sim.beer.actions.add_team', beer_fallbacks['sim.beer.actions.add_team']) }}
@@ -161,6 +173,16 @@
             </div>
           </div>
           <div class="chart-box"><canvas id="chart-order-demand"></canvas></div>
+          <div class="row g-3 mt-3">
+            <div class="col-12 col-xl-6">
+              <h3 class="h6 mb-2">{{ get_translation('sim.beer.dashboard.chart_role_orders', beer_fallbacks['sim.beer.dashboard.chart_role_orders']) }}</h3>
+              <div class="chart-box"><canvas id="chart-role-orders"></canvas></div>
+            </div>
+            <div class="col-12 col-xl-6">
+              <h3 class="h6 mb-2">{{ get_translation('sim.beer.dashboard.chart_variance_ratio', beer_fallbacks['sim.beer.dashboard.chart_variance_ratio']) }}</h3>
+              <div class="chart-box"><canvas id="chart-variance"></canvas></div>
+            </div>
+          </div>
         </div>
       </section>
     </div>
@@ -198,6 +220,44 @@
           </button>
           <button type="submit" class="btn btn-primary">
             {{ get_translation('sim.beer.actions.save', beer_fallbacks['sim.beer.actions.save']) }}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Shock modal (Bootstrap 5 via vanilla JS) -->
+<div class="modal fade" id="shockModal" tabindex="-1" aria-labelledby="shockModalLabel" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <form id="shock-form">
+        <div class="modal-header">
+          <h5 class="modal-title" id="shockModalLabel">
+            {{ get_translation('sim.beer.actions.inject_shock', beer_fallbacks['sim.beer.actions.inject_shock']) }}
+          </h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ get_translation('sim.beer.actions.cancel', beer_fallbacks['sim.beer.actions.cancel']) }}"></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-3">
+            <label class="form-label" for="shock-round">
+              {{ get_translation('sim.beer.common.round', beer_fallbacks['sim.beer.common.round']) }}
+            </label>
+            <input type="number" class="form-control" id="shock-round" name="round" min="1" step="1" value="{{ current_round if current_round > 0 else 1 }}" required>
+          </div>
+          <div class="mb-1">
+            <label class="form-label" for="shock-units">
+              {{ get_translation('sim.beer.form.shock_units', beer_fallbacks['sim.beer.form.shock_units']) }}
+            </label>
+            <input type="number" class="form-control" id="shock-units" name="units" min="0" step="1" value="8" required>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">
+            {{ get_translation('sim.beer.actions.cancel', beer_fallbacks['sim.beer.actions.cancel']) }}
+          </button>
+          <button type="submit" class="btn btn-danger">
+            {{ get_translation('sim.beer.actions.inject_shock', beer_fallbacks['sim.beer.actions.inject_shock']) }}
           </button>
         </div>
       </form>
@@ -244,11 +304,13 @@
     status: root.dataset.status || 'Draft',
     currentRound: Number(root.dataset.currentRound || 0),
     totalRounds: Number(root.dataset.totalRounds || 0),
-    chartData: initialData.chart_data || {rounds: [], labels: [], datasets: [], order_demand: {}},
+    chartData: initialData.chart_data || {rounds: [], labels: [], datasets: [], order_demand: {}, bullwhip: {roles: [], teams: {}}},
     leaderboard: initialData.leaderboard || [],
     roundCostChart: null,
     cumulativeChart: null,
-    orderDemandChart: null
+    orderDemandChart: null,
+    roleOrdersChart: null,
+    varianceChart: null
   };
 
   const alertBox = document.getElementById('dashboard-alert');
@@ -257,6 +319,8 @@
   const bullwhipSelect = document.getElementById('bullwhip-team');
   const modalElement = document.getElementById('addTeamModal');
   const addTeamForm = document.getElementById('add-team-form');
+  const shockModalElement = document.getElementById('shockModal');
+  const shockForm = document.getElementById('shock-form');
 
   function showAlert(message, isError) {
     if (!alertBox) return;
@@ -272,6 +336,7 @@
   function statusBadgeClass(status) {
     const key = String(status || 'Draft').toLowerCase();
     if (key === 'running') return 'badge bg-success';
+    if (key === 'paused') return 'badge bg-warning text-dark';
     if (key === 'completed') return 'badge bg-primary';
     return 'badge bg-secondary';
   }
@@ -341,7 +406,7 @@
   }
 
   function destroyCharts() {
-    ['roundCostChart', 'cumulativeChart', 'orderDemandChart'].forEach(function (key) {
+    ['roundCostChart', 'cumulativeChart', 'orderDemandChart', 'roleOrdersChart', 'varianceChart'].forEach(function (key) {
       if (state[key]) {
         state[key].destroy();
         state[key] = null;
@@ -489,6 +554,73 @@
     });
   }
 
+  function buildRoleOrdersChart(chartData, teamId) {
+    const canvas = document.getElementById('chart-role-orders');
+    if (!canvas || typeof Chart === 'undefined') return;
+    const orderDemand = (chartData.order_demand || {})[String(teamId)] || {};
+    const ordersByRole = orderDemand.orders_by_role || {};
+    const labels = orderDemand.labels || chartData.labels || [];
+    const roles = ['Retailer', 'Wholesaler', 'Distributor', 'Factory'];
+    const roleColors = ['#e74c3c', '#3498db', '#2ecc71', '#f1c40f'];
+    const datasets = roles.map(function (role, index) {
+      const roleKey = 'sim.beer.role.' + role.toLowerCase();
+      return {
+        label: t(roleKey, role),
+        data: ordersByRole[role] || [],
+        borderColor: roleColors[index],
+        backgroundColor: roleColors[index],
+        tension: 0.2,
+        fill: false,
+        pointRadius: 2
+      };
+    });
+    state.roleOrdersChart = new Chart(canvas.getContext('2d'), {
+      type: 'line',
+      data: {labels: labels, datasets: datasets},
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: {mode: 'index', intersect: false},
+        plugins: {legend: {position: 'bottom'}},
+        scales: {y: {beginAtZero: true}}
+      }
+    });
+  }
+
+  function buildVarianceChart(chartData, teamId) {
+    const canvas = document.getElementById('chart-variance');
+    if (!canvas || typeof Chart === 'undefined') return;
+    const bullwhipTeam = ((chartData.bullwhip || {}).teams || {})[String(teamId)] || {};
+    const orderDemand = (chartData.order_demand || {})[String(teamId)] || {};
+    const ratios = bullwhipTeam.ratios || orderDemand.bullwhip_ratio || {};
+    const roles = ['Retailer', 'Wholesaler', 'Distributor', 'Factory'];
+    const labels = roles.map(function (role) {
+      return t('sim.beer.role.' + role.toLowerCase(), role);
+    });
+    const values = roles.map(function (role) {
+      return Number(ratios[role] || 0);
+    });
+    const roleColors = ['#e74c3c', '#3498db', '#2ecc71', '#f1c40f'];
+    state.varianceChart = new Chart(canvas.getContext('2d'), {
+      type: 'bar',
+      data: {
+        labels: labels,
+        datasets: [{
+          label: t('sim.beer.dashboard.variance_ratio', 'Variance ratio'),
+          data: values,
+          backgroundColor: roleColors,
+          borderRadius: 4
+        }]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {legend: {display: false}},
+        scales: {y: {beginAtZero: true}}
+      }
+    });
+  }
+
   function buildCharts(chartData) {
     if (typeof Chart === 'undefined') return;
     destroyCharts();
@@ -497,6 +629,8 @@
     const selectedTeam = populateBullwhipSelect(chartData);
     if (selectedTeam) {
       buildOrderDemandChart(chartData, selectedTeam);
+      buildRoleOrdersChart(chartData, selectedTeam);
+      buildVarianceChart(chartData, selectedTeam);
     }
   }
 
@@ -517,6 +651,10 @@
 
     const startBtn = document.getElementById('btn-start-session');
     const computeBtn = document.getElementById('btn-compute-round');
+    const pauseBtn = document.getElementById('btn-pause-session');
+    const resumeBtn = document.getElementById('btn-resume-session');
+    const shockBtn = document.getElementById('btn-open-shock');
+    const endBtn = document.getElementById('btn-end-session');
     const computeLabel = document.getElementById('compute-round-label');
     const nextIndicator = document.getElementById('next-round-indicator');
     const statusKey = String(status).toLowerCase();
@@ -527,6 +665,20 @@
     }
     if (computeBtn) {
       computeBtn.disabled = statusKey !== 'running' || currentRound < 1;
+    }
+    if (pauseBtn) {
+      pauseBtn.classList.toggle('d-none', statusKey !== 'running');
+      pauseBtn.disabled = statusKey !== 'running';
+    }
+    if (resumeBtn) {
+      resumeBtn.classList.toggle('d-none', statusKey !== 'paused');
+      resumeBtn.disabled = statusKey !== 'paused';
+    }
+    if (shockBtn) {
+      shockBtn.classList.toggle('d-none', statusKey !== 'running' && statusKey !== 'paused');
+    }
+    if (endBtn) {
+      endBtn.classList.toggle('d-none', statusKey !== 'running' && statusKey !== 'paused');
     }
     if (computeLabel) {
       const base = t('sim.beer.actions.compute_round', 'Compute round');
@@ -572,7 +724,10 @@
       data = {};
     }
     if (!response.ok || data.ok === false) {
-      throw new Error(data.error || ('HTTP ' + response.status));
+      const error = new Error(data.error || ('HTTP ' + response.status));
+      error.code = data.error || 'http_error';
+      error.data = data;
+      throw error;
     }
     return data;
   }
@@ -620,6 +775,16 @@
     }
   }
 
+  async function requestCompute(roundNo, force) {
+    const response = await fetch(sessionUrl + '/compute-round', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({round: roundNo, force: !!force})
+    });
+    return readJson(response);
+  }
+
   async function computeRound() {
     hideAlert();
     const roundNo = Number(state.currentRound || 0);
@@ -627,16 +792,20 @@
     const button = document.getElementById('btn-compute-round');
     if (button) button.disabled = true;
     try {
-      const response = await fetch(
-        sessionUrl + '/rounds/' + roundNo + '/compute',
-        {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {'Content-Type': 'application/json'},
-          body: '{}'
+      try {
+        await requestCompute(roundNo, false);
+      } catch (gateErr) {
+        if (gateErr.code !== 'not_all_teams_submitted') throw gateErr;
+        const proceed = window.confirm(t(
+          'sim.beer.dashboard.force_compute_confirm',
+          'Not all teams have submitted all role decisions. Force compute this round?'
+        ));
+        if (!proceed) {
+          if (button) button.disabled = false;
+          return;
         }
-      );
-      await readJson(response);
+        await requestCompute(roundNo, true);
+      }
       if (liveIndicator) liveIndicator.classList.remove('d-none');
       if (liveText) {
         liveText.textContent = t(
@@ -652,6 +821,51 @@
     } catch (err) {
       showAlert(err.message || t('sim.beer.dashboard.error_generic', 'Operation failed'), true);
       if (button) button.disabled = false;
+    }
+  }
+
+  async function runSessionControl(suffix, body) {
+    hideAlert();
+    try {
+      const response = await fetch(sessionUrl + suffix, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body || {})
+      });
+      await readJson(response);
+      await refreshDashboard(true);
+    } catch (err) {
+      showAlert(err.message || t('sim.beer.dashboard.error_generic', 'Operation failed'), true);
+    }
+  }
+
+  async function submitShock(event) {
+    event.preventDefault();
+    const roundInput = document.getElementById('shock-round');
+    const unitsInput = document.getElementById('shock-units');
+    const roundNo = Number(roundInput ? roundInput.value : 0);
+    const units = Number(unitsInput ? unitsInput.value : 0);
+    if (!Number.isInteger(roundNo) || roundNo < 1 || unitsInput.value === '' || Number.isNaN(units) || units < 0) {
+      showAlert(t('sim.beer.dashboard.error_generic', 'Operation failed'), true);
+      return;
+    }
+    try {
+      const response = await fetch(sessionUrl + '/shock', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({round: roundNo, units: units})
+      });
+      await readJson(response);
+      if (shockModalElement && window.bootstrap) {
+        const modal = bootstrap.Modal.getInstance(shockModalElement);
+        if (modal) modal.hide();
+      }
+      showAlert(t('sim.beer.dashboard.shock_applied', 'Demand shock applied'), false);
+      await refreshDashboard(false);
+    } catch (err) {
+      showAlert(err.message || t('sim.beer.dashboard.error_generic', 'Operation failed'), true);
     }
   }
 
@@ -689,6 +903,29 @@
   if (startBtn) startBtn.addEventListener('click', startSession);
   const computeBtn = document.getElementById('btn-compute-round');
   if (computeBtn) computeBtn.addEventListener('click', computeRound);
+  const pauseBtn = document.getElementById('btn-pause-session');
+  if (pauseBtn) pauseBtn.addEventListener('click', function () {
+    runSessionControl('/pause', {});
+  });
+  const resumeBtn = document.getElementById('btn-resume-session');
+  if (resumeBtn) resumeBtn.addEventListener('click', function () {
+    runSessionControl('/resume', {});
+  });
+  const endBtn = document.getElementById('btn-end-session');
+  if (endBtn) endBtn.addEventListener('click', function () {
+    if (window.confirm(t('sim.beer.dashboard.end_session_confirm', 'End this session now?'))) {
+      runSessionControl('/end', {});
+    }
+  });
+  const shockBtn = document.getElementById('btn-open-shock');
+  if (shockBtn) {
+    shockBtn.addEventListener('click', function () {
+      if (shockModalElement && window.bootstrap) {
+        new bootstrap.Modal(shockModalElement).show();
+      }
+    });
+  }
+  if (shockForm) shockForm.addEventListener('submit', submitShock);
   const addTeamBtn = document.getElementById('btn-open-add-team');
   if (addTeamBtn) {
     addTeamBtn.addEventListener('click', function () {
@@ -700,11 +937,15 @@
   if (addTeamForm) addTeamForm.addEventListener('submit', submitAddTeam);
   if (bullwhipSelect) {
     bullwhipSelect.addEventListener('change', function () {
-      if (state.orderDemandChart) {
-        state.orderDemandChart.destroy();
-        state.orderDemandChart = null;
-      }
+      ['orderDemandChart', 'roleOrdersChart', 'varianceChart'].forEach(function (key) {
+        if (state[key]) {
+          state[key].destroy();
+          state[key] = null;
+        }
+      });
       buildOrderDemandChart(state.chartData, bullwhipSelect.value);
+      buildRoleOrdersChart(state.chartData, bullwhipSelect.value);
+      buildVarianceChart(state.chartData, bullwhipSelect.value);
     });
   }
 

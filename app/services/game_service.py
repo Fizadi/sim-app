@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from statistics import pvariance
 
 from sqlalchemy import text
 
@@ -24,6 +25,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_TENANT_ID = 1
 SUPER_ADMIN_TENANT_ID = 0
+
+# In-memory fallback for minimal schemas without t_GameSessions.ConfigJson.
+_SESSION_CONFIG_FALLBACK = {}
 
 
 # ---------------------------------------------------------------------------
@@ -135,12 +139,188 @@ def _table_columns(db_session, table):
     return [str(col) for col in result.keys()]
 
 
+def _column_map(db_session, table):
+    return {str(col).lower(): str(col) for col in _table_columns(db_session, table)}
+
+
 def _first_column(columns_lower, candidates):
     for candidate in candidates:
         match = columns_lower.get(str(candidate).lower())
         if match is not None:
             return match
     return None
+
+
+def _round_number_column(db_session):
+    columns = _column_map(db_session, 't_Rounds')
+    return _first_column(columns, ('RoundNo', 'RoundNumber'))
+
+
+def _fetch_round_row(db_session, session_id, round_no, tenant_id):
+    round_col = _round_number_column(db_session)
+    if not round_col:
+        raise RuntimeError('t_Rounds has no round number column')
+    return db_session.execute(
+        text(
+            "SELECT * FROM t_Rounds "
+            f"WHERE SessionID = :session_id AND [{round_col}] = :round_no "
+            "AND (TenantID = :tenant_id OR :tenant_id = 0)"
+        ),
+        {
+            'session_id': str(session_id),
+            'round_no': int(round_no),
+            'tenant_id': tenant_id,
+        },
+    ).first()
+
+
+def _fetch_round_child_rows(
+    db_session,
+    table,
+    session_id,
+    tenant_id,
+    team_id=None,
+    round_no=None,
+    round_lt=None,
+    order_desc=False,
+    limit=None,
+):
+    """Fetch rows linked to a session's rounds on either schema layout.
+
+    Legacy/test schemas store ``SessionID`` and ``RoundNo`` on child tables;
+    the Sim_database schema stores only ``RoundID`` and joins to t_Rounds,
+    whose round number column is ``RoundNumber``. Rows always expose a
+    ``RoundNo`` alias so callers can use one extraction path.
+    """
+    columns = _column_map(db_session, table)
+    tenant_col = _first_column(columns, ('TenantID', 'tenant_id')) or 'TenantID'
+    session_col = _first_column(columns, ('SessionID', 'session_id'))
+    round_id_col = _first_column(columns, ('RoundID', 'RoundId'))
+    child_round_col = _first_column(
+        columns, ('RoundNo', 'RoundNumber', 'round_no', 'round_number')
+    )
+    team_col = _first_column(columns, ('TeamID', 'TeamId', 'team_id'))
+
+    params = {'session_id': str(session_id), 'tenant_id': tenant_id}
+    if session_col and child_round_col:
+        where = [
+            f"[{session_col}] = :session_id",
+            f"([{tenant_col}] = :tenant_id OR :tenant_id = 0)",
+        ]
+        if team_id is not None and team_col:
+            where.append(f"[{team_col}] = :team_id")
+            params['team_id'] = str(team_id)
+        if round_no is not None:
+            where.append(f"[{child_round_col}] = :round_no")
+            params['round_no'] = int(round_no)
+        if round_lt is not None:
+            where.append(f"[{child_round_col}] < :round_lt")
+            params['round_lt'] = int(round_lt)
+        sql = (
+            f"SELECT * FROM {table} WHERE {' AND '.join(where)}"
+        )
+        if order_desc:
+            sql += f" ORDER BY [{child_round_col}] DESC"
+        rows = db_session.execute(text(sql), params).fetchall()
+        if limit is not None:
+            rows = rows[:int(limit)]
+        return rows
+
+    if round_id_col:
+        round_col = _round_number_column(db_session)
+        if not round_col:
+            raise RuntimeError('t_Rounds has no round number column')
+        where = [
+            "r.SessionID = :session_id",
+            f"(c.[{tenant_col}] = :tenant_id OR :tenant_id = 0)",
+        ]
+        if team_id is not None and team_col:
+            where.append(f"c.[{team_col}] = :team_id")
+            params['team_id'] = str(team_id)
+        if round_no is not None:
+            where.append(f"r.[{round_col}] = :round_no")
+            params['round_no'] = int(round_no)
+        if round_lt is not None:
+            where.append(f"r.[{round_col}] < :round_lt")
+            params['round_lt'] = int(round_lt)
+        sql = (
+            f"SELECT c.*, r.[{round_col}] AS RoundNo "
+            f"FROM {table} c "
+            f"JOIN t_Rounds r ON r.[{round_id_col}] = c.[{round_id_col}] "
+            "AND r.TenantID = c.TenantID "
+            f"WHERE {' AND '.join(where)}"
+        )
+        if order_desc:
+            sql += f" ORDER BY r.[{round_col}] DESC"
+        rows = db_session.execute(text(sql), params).fetchall()
+        if limit is not None:
+            rows = rows[:int(limit)]
+        return rows
+
+    raise RuntimeError(f'Cannot resolve round linkage for {table}')
+
+
+def _delete_round_child_rows(db_session, table, session_id, round_no, tenant_id):
+    columns = _column_map(db_session, table)
+    tenant_col = _first_column(columns, ('TenantID', 'tenant_id')) or 'TenantID'
+    session_col = _first_column(columns, ('SessionID', 'session_id'))
+    round_id_col = _first_column(columns, ('RoundID', 'RoundId'))
+    child_round_col = _first_column(
+        columns, ('RoundNo', 'RoundNumber', 'round_no', 'round_number')
+    )
+    if session_col and child_round_col:
+        return db_session.execute(
+            text(
+                f"DELETE FROM {table} "
+                f"WHERE [{session_col}] = :session_id "
+                f"AND [{child_round_col}] = :round_no "
+                f"AND ([{tenant_col}] = :tenant_id OR :tenant_id = 0)"
+            ),
+            {
+                'session_id': str(session_id),
+                'round_no': int(round_no),
+                'tenant_id': tenant_id,
+            },
+        ).rowcount
+    if round_id_col:
+        round_row = _fetch_round_row(
+            db_session, session_id, round_no, tenant_id
+        )
+        if round_row is None:
+            return 0
+        round_data = _row_to_dict(round_row) or {}
+        round_id = _field(round_data, 'RoundID', 'RoundId')
+        if round_id is None:
+            return 0
+        return db_session.execute(
+            text(
+                f"DELETE FROM {table} "
+                f"WHERE [{round_id_col}] = :round_id "
+                f"AND ([{tenant_col}] = :tenant_id OR :tenant_id = 0)"
+            ),
+            {'round_id': round_id, 'tenant_id': tenant_id},
+        ).rowcount
+    raise RuntimeError(f'Cannot resolve round linkage for {table}')
+
+
+def _set_round_status(db_session, session_id, round_no, tenant_id, status):
+    columns = _column_map(db_session, 't_Rounds')
+    round_col = _first_column(columns, ('RoundNo', 'RoundNumber'))
+    if not round_col:
+        return 0
+    return db_session.execute(
+        text(
+            "UPDATE t_Rounds SET Status = :status "
+            f"WHERE SessionID = :session_id AND [{round_col}] = :round_no "
+            "AND (TenantID = :tenant_id OR :tenant_id = 0)"
+        ),
+        {
+            'status': status,
+            'session_id': str(session_id),
+            'round_no': int(round_no),
+            'tenant_id': tenant_id,
+        },
+    ).rowcount
 
 
 def _mapped_column(mapped_values, candidates):
@@ -288,7 +468,9 @@ def _round_dict(row):
         'round_id': str(round_id) if round_id is not None else None,
         'session_id': str(session_id) if session_id is not None else None,
         'tenant_id': _field(data, 'TenantID', 'tenant_id'),
-        'round_no': _field(data, 'RoundNo', 'round_no'),
+        'round_no': _field(
+            data, 'RoundNo', 'RoundNumber', 'round_no', 'round_number'
+        ),
         'status': _field(data, 'Status', 'status'),
     }
 
@@ -399,6 +581,19 @@ def _session_actual_tenant(data):
         return DEFAULT_TENANT_ID
 
 
+def _deep_merge(base, override):
+    result = dict(base or {})
+    for key, value in (override or {}).items():
+        if (
+            isinstance(value, dict)
+            and isinstance(result.get(key), dict)
+        ):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
 def _scenario_config_from_dict(data):
     raw = _field(
         data,
@@ -413,6 +608,22 @@ def _scenario_config_from_dict(data):
                 break
     config = _parse_json(raw, {})
     return config if isinstance(config, dict) else {}
+
+
+def _session_config_override(session_data):
+    raw = _field(
+        session_data,
+        'ConfigJson', 'ConfigJSON', 'config_json', 'Config',
+    )
+    config = _parse_json(raw, {})
+    if isinstance(config, dict) and config:
+        return config
+    session_id = _field(session_data, 'SessionID', 'session_id')
+    if session_id is not None:
+        cached = _SESSION_CONFIG_FALLBACK.get(str(session_id))
+        if isinstance(cached, dict):
+            return cached
+    return {}
 
 
 def _load_scenario_config(db_session, session_data, tenant_id):
@@ -436,7 +647,11 @@ def _load_scenario_config(db_session, session_data, tenant_id):
             break
     if selected is None:
         selected = _row_to_dict(rows[0])
-    return _scenario_config_from_dict(selected)
+    config = _scenario_config_from_dict(selected)
+    override = _session_config_override(session_data)
+    if override:
+        config = _deep_merge(config, override)
+    return config
 
 
 def _teams_for_session(db_session, session_id, tenant_id):
@@ -452,18 +667,9 @@ def _teams_for_session(db_session, session_id, tenant_id):
 
 
 def _ensure_round(db_session, session_id, tenant_id, round_no, status='Open'):
-    existing = db_session.execute(
-        text(
-            "SELECT * FROM t_Rounds "
-            "WHERE SessionID = :session_id AND RoundNo = :round_no "
-            "AND (TenantID = :tenant_id OR :tenant_id = 0)"
-        ),
-        {
-            'session_id': str(session_id),
-            'round_no': int(round_no),
-            'tenant_id': tenant_id,
-        },
-    ).first()
+    existing = _fetch_round_row(
+        db_session, session_id, round_no, tenant_id
+    )
     if existing is not None:
         return _round_dict(existing)
 
@@ -501,6 +707,281 @@ def _total_rounds(config):
     except (TypeError, ValueError):
         rounds = 36
     return max(1, rounds)
+
+
+def _flag(value, default=True):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text_value = str(value).strip().lower()
+    if text_value in ('1', 'true', 'yes', 'on'):
+        return True
+    if text_value in ('0', 'false', 'no', 'off', ''):
+        return False
+    return default
+
+
+def _canonical_role(role):
+    if role is None:
+        return None
+    lookup = {item.lower(): item for item in engine.ROLES}
+    return lookup.get(str(role).strip().lower())
+
+
+def _session_member_rows(db_session, session_id, tenant_id):
+    rows = db_session.execute(
+        text(
+            "SELECT tm.*, t.Name AS TeamName, t.ColorHex AS TeamColorHex, "
+            "t.SessionID AS TeamSessionID "
+            "FROM t_TeamMembers tm "
+            "JOIN t_Teams t ON t.TeamID = tm.TeamID "
+            "AND t.TenantID = tm.TenantID "
+            "WHERE t.SessionID = :session_id "
+            "AND (t.TenantID = :tenant_id OR :tenant_id = 0)"
+        ),
+        {'session_id': str(session_id), 'tenant_id': tenant_id},
+    ).fetchall()
+    return [_row_to_dict(row) or {} for row in rows]
+
+
+def _round_decision_roles(db_session, session_id, round_no, tenant_id):
+    rows = _fetch_round_child_rows(
+        db_session,
+        't_Decisions',
+        session_id,
+        tenant_id,
+        round_no=round_no,
+    )
+    submissions = {}
+    for row in rows:
+        decision = _decision_dict(row)
+        team_id = decision.get('team_id')
+        role = _canonical_role(decision.get('role'))
+        if team_id is None or role is None:
+            continue
+        if decision.get('order_qty') is None:
+            continue
+        submissions.setdefault(str(team_id), set()).add(role)
+    return submissions
+
+
+def _round_readiness(
+    db_session, session_id, round_no, tenant_id, teams, config, members=None
+):
+    # Legacy scenarios without the key stay permissive (existing behaviour);
+    # MIT-aligned scenarios such as classic_36 set requireAllTeams=true, while
+    # the API force flag can always override the gate.
+    require_all = _flag(
+        config.get(
+            'requireAllTeams',
+            config.get('require_all_teams', False),
+        ),
+        default=False,
+    )
+    if members is None:
+        members = _session_member_rows(db_session, session_id, tenant_id)
+    submissions = _round_decision_roles(
+        db_session, session_id, round_no, tenant_id
+    )
+    member_teams = {
+        str(member.get('TeamID') or member.get('TeamId') or '')
+        for member in members
+        if member.get('TeamID') or member.get('TeamId')
+    }
+    missing = []
+    for team in teams:
+        team_id = str(team['team_id'])
+        if team_id not in member_teams:
+            continue
+        submitted = submissions.get(team_id, set())
+        missing_roles = [role for role in engine.ROLES if role not in submitted]
+        if missing_roles:
+            missing.append({
+                'team_id': team_id,
+                'team_name': team.get('name'),
+                'missing_roles': missing_roles,
+                'submitted_roles': sorted(submitted),
+            })
+    return {
+        'session_id': str(session_id),
+        'round_no': int(round_no),
+        'require_all_teams': require_all,
+        'ready': not missing,
+        'missing': missing,
+        'staffed_teams': sorted(member_teams),
+        'submissions': {
+            team_id: sorted(roles)
+            for team_id, roles in submissions.items()
+        },
+    }
+
+
+def _maybe_rotate_roles(
+    db_session, session_id, tenant_id, teams, config, round_no, total_rounds
+):
+    rotation = config.get(
+        'roleRotation', config.get('role_rotation', False)
+    )
+    if not _flag(rotation, default=False):
+        return
+    if round_no >= total_rounds:
+        return
+    every = 1
+    if (
+        isinstance(rotation, (int, float))
+        and not isinstance(rotation, bool)
+        and rotation > 1
+    ):
+        every = int(rotation)
+    if round_no % every != 0:
+        return
+
+    members = _session_member_rows(db_session, session_id, tenant_id)
+    by_team = {}
+    for member in members:
+        team_id = member.get('TeamID') or member.get('TeamId')
+        if team_id is None:
+            continue
+        by_team.setdefault(str(team_id), []).append(member)
+    for team_members in by_team.values():
+        if len(team_members) < 2:
+            continue
+        team_members.sort(
+            key=lambda item: str(
+                item.get('UserID', item.get('UserId', '')) or ''
+            )
+        )
+        current_roles = []
+        for index, member in enumerate(team_members):
+            role = _canonical_role(
+                member.get('RoleInTeam') or member.get('Role')
+            )
+            if role is None:
+                role = engine.ROLES[index % len(engine.ROLES)]
+            current_roles.append(role)
+        rotated = current_roles[1:] + current_roles[:1]
+        for member, role in zip(team_members, rotated):
+            team_id = member.get('TeamID') or member.get('TeamId')
+            user_id = member.get('UserID', member.get('UserId'))
+            if team_id is None or user_id is None:
+                continue
+            db_session.execute(
+                text(
+                    "UPDATE t_TeamMembers SET RoleInTeam = :role "
+                    "WHERE TeamID = :team_id AND UserID = :user_id "
+                    "AND (TenantID = :tenant_id OR :tenant_id = 0)"
+                ),
+                {
+                    'role': role,
+                    'team_id': str(team_id),
+                    'user_id': user_id,
+                    'tenant_id': tenant_id,
+                },
+            )
+
+
+def is_facilitator(session_data, tenant_id, user_id):
+    """Return True for the session facilitator or a Super Admin (tenant 0)."""
+    try:
+        if int(tenant_id) == SUPER_ADMIN_TENANT_ID:
+            return True
+    except (TypeError, ValueError):
+        pass
+    facilitator_id = _field(
+        session_data or {}, 'facilitator_id', 'FacilitatorID', 'FacilitatorId'
+    )
+    if facilitator_id is None or user_id is None:
+        return False
+    return str(facilitator_id) == str(user_id)
+
+
+def get_team_membership(session_id, user_id, tenant_id=None):
+    """Return the caller's team/role membership for a session, if any."""
+    if user_id is None:
+        return None
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        scope = _resolve_scope(tenant_id)
+        rows = db_session.execute(
+            text(
+                "SELECT tm.*, t.Name AS TeamName, t.ColorHex AS TeamColorHex "
+                "FROM t_TeamMembers tm "
+                "JOIN t_Teams t ON t.TeamID = tm.TeamID "
+                "AND t.TenantID = tm.TenantID "
+                "WHERE t.SessionID = :session_id AND tm.UserID = :user_id "
+                "AND (t.TenantID = :tenant_id OR :tenant_id = 0)"
+            ),
+            {
+                'session_id': str(session_id),
+                'user_id': user_id,
+                'tenant_id': scope,
+            },
+        ).fetchall()
+        if not rows:
+            return None
+        data = _row_to_dict(rows[0]) or {}
+        member_id = _field(
+            data,
+            'TeamMemberID', 'TeamMemberId', 'MemberID', 'MemberId',
+            'member_id', default=user_id,
+        )
+        team_id = _field(data, 'TeamID', 'TeamId', 'team_id')
+        return {
+            'team_id': str(team_id) if team_id is not None else None,
+            'member_id': member_id if member_id is not None else user_id,
+            'role_in_team': _field(
+                data, 'RoleInTeam', 'Role', 'role_in_team'
+            ),
+            'team_name': _field(
+                data, 'TeamName', 'team_name', 'Name', 'name'
+            ),
+            'color_hex': _field(
+                data, 'TeamColorHex', 'ColorHex', 'color_hex'
+            ),
+        }
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+
+
+def get_session_config(session_id, tenant_id=None):
+    """Return the effective merged scenario config for a session."""
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        session_data, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        return _load_scenario_config(db_session, session_data, actual_tenant)
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+
+
+def get_round_readiness(session_id, round_no, tenant_id=None):
+    """Return per-team submission readiness for a round."""
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        session_data, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        try:
+            round_no = int(round_no)
+        except (TypeError, ValueError):
+            raise ValueError('invalid_round_no')
+        config = _load_scenario_config(db_session, session_data, actual_tenant)
+        teams = _teams_for_session(db_session, session_id, actual_tenant)
+        return _round_readiness(
+            db_session, session_id, round_no, actual_tenant, teams, config
+        )
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -742,46 +1223,81 @@ def start_session(session_id, tenant_id=None):
             "AND (TenantID = :tenant_id OR :tenant_id = 0)",
             {'session_id': str(session_id), 'tenant_id': actual_tenant},
         )
-        _ensure_round(db_session, session_id, actual_tenant, 1, status='Open')
+        round_one = _ensure_round(
+            db_session, session_id, actual_tenant, 1, status='Open'
+        )
+        state_columns = _column_map(db_session, 't_RoundStates')
+        legacy_round_link = (
+            'sessionid' in state_columns
+            and (
+                'roundno' in state_columns
+                or 'roundnumber' in state_columns
+            )
+        )
 
         teams = _teams_for_session(db_session, session_id, actual_tenant)
         for team in teams:
             team_id = team['team_id']
-            existing = db_session.execute(
-                text(
-                    "SELECT * FROM t_RoundStates "
-                    "WHERE SessionID = :session_id AND TeamID = :team_id "
-                    "AND RoundNo = 0 "
-                    "AND (TenantID = :tenant_id OR :tenant_id = 0)"
-                ),
-                {
-                    'session_id': str(session_id),
-                    'team_id': team_id,
-                    'tenant_id': actual_tenant,
-                },
-            ).first()
-            if existing is None:
-                _insert_row(
+            if legacy_round_link:
+                existing = db_session.execute(
+                    text(
+                        "SELECT * FROM t_RoundStates "
+                        "WHERE SessionID = :session_id AND TeamID = :team_id "
+                        "AND RoundNo = 0 "
+                        "AND (TenantID = :tenant_id OR :tenant_id = 0)"
+                    ),
+                    {
+                        'session_id': str(session_id),
+                        'team_id': team_id,
+                        'tenant_id': actual_tenant,
+                    },
+                ).first()
+                state_specs = [
+                    (
+                        (
+                            'StateID', 'StateId', 'RoundStateID',
+                            'RoundStateId', 'ID', 'Id',
+                        ),
+                        str(uuid.uuid4()),
+                    ),
+                    (('TenantID', 'TenantId'), actual_tenant),
+                    (('SessionID', 'SessionId'), str(session_id)),
+                    (('TeamID', 'TeamId'), team_id),
+                    (('RoundNo', 'RoundNumber'), 0),
+                    (
+                        ('StateJson', 'StateJSON'),
+                        _dumps(initial_state),
+                    ),
+                ]
+            else:
+                existing_rows = _fetch_round_child_rows(
                     db_session,
                     't_RoundStates',
-                    [
-                        (
-                            (
-                                'StateID', 'StateId', 'RoundStateID',
-                                'RoundStateId', 'ID', 'Id',
-                            ),
-                            str(uuid.uuid4()),
-                        ),
-                        (('TenantID', 'TenantId'), actual_tenant),
-                        (('SessionID', 'SessionId'), str(session_id)),
-                        (('TeamID', 'TeamId'), team_id),
-                        (('RoundNo', 'RoundNumber'), 0),
-                        (
-                            ('StateJson', 'StateJSON'),
-                            _dumps(initial_state),
-                        ),
-                    ],
+                    session_id,
+                    actual_tenant,
+                    team_id=team_id,
+                    round_no=1,
+                    limit=1,
                 )
+                existing = existing_rows[0] if existing_rows else None
+                state_specs = [
+                    (
+                        (
+                            'StateID', 'StateId', 'RoundStateID',
+                            'RoundStateId', 'ID', 'Id',
+                        ),
+                        str(uuid.uuid4()),
+                    ),
+                    (('TenantID', 'TenantId'), actual_tenant),
+                    (('RoundID', 'RoundId'), round_one.get('round_id')),
+                    (('TeamID', 'TeamId'), team_id),
+                    (
+                        ('StateJson', 'StateJSON'),
+                        _dumps(initial_state),
+                    ),
+                ]
+            if existing is None:
+                _insert_row(db_session, 't_RoundStates', state_specs)
 
         db_session.commit()
         row = db_session.execute(
@@ -820,6 +1336,13 @@ def submit_decision(
         session_data, actual_tenant = _load_session_row(
             db_session, session_id, tenant_id
         )
+        status_value = str(
+            _field(session_data, 'Status', 'status', default='') or ''
+        ).strip().lower()
+        if status_value == 'paused':
+            raise ValueError('session_paused')
+        if status_value == 'completed':
+            raise ValueError('session_completed')
         team_row = db_session.execute(
             text(
                 "SELECT * FROM t_Teams "
@@ -877,6 +1400,14 @@ def submit_decision(
         if existing is not None:
             return _decision_dict(existing)
 
+        round_row = _fetch_round_row(
+            db_session, session_id, round_no, actual_tenant
+        )
+        if round_row is None:
+            raise LookupError('round_not_found')
+        round_data = _row_to_dict(round_row) or {}
+        round_id = _field(round_data, 'RoundID', 'RoundId')
+
         payload = {'order_qty': order_qty, 'role': canonical_role}
         decision_id = str(uuid.uuid4())
         inserted = _insert_row(
@@ -889,12 +1420,14 @@ def submit_decision(
                 ),
                 (('TenantID', 'TenantId'), actual_tenant),
                 (('SessionID', 'SessionId'), str(session_id)),
+                (('RoundID', 'RoundId'), round_id),
                 (('RoundNo', 'RoundNumber'), round_no),
                 (('TeamID', 'TeamId'), str(team_id)),
                 (
                     ('MemberID', 'MemberId', 'TeamMemberID'),
                     member_id,
                 ),
+                (('ActionType',), 'Order'),
                 (('IdempotencyKey',), idempotency_key),
                 (('PayloadJson', 'PayloadJSON'), _dumps(payload)),
                 (('Role',), canonical_role),
@@ -935,20 +1468,14 @@ def submit_decision(
 def _apply_round_decisions(
     db_session, state, session_id, team_id, round_no, tenant_id
 ):
-    rows = db_session.execute(
-        text(
-            "SELECT * FROM t_Decisions "
-            "WHERE SessionID = :session_id AND RoundNo = :round_no "
-            "AND TeamID = :team_id "
-            "AND (TenantID = :tenant_id OR :tenant_id = 0)"
-        ),
-        {
-            'session_id': str(session_id),
-            'round_no': int(round_no),
-            'team_id': str(team_id),
-            'tenant_id': tenant_id,
-        },
-    ).fetchall()
+    rows = _fetch_round_child_rows(
+        db_session,
+        't_Decisions',
+        session_id,
+        tenant_id,
+        team_id=team_id,
+        round_no=round_no,
+    )
     for row in rows:
         decision = _decision_dict(row)
         role = decision.get('role')
@@ -964,14 +1491,9 @@ def _apply_round_decisions(
 
 def _cumulative_scores(db_session, session_id, tenant_id):
     """Aggregate cumulative costs and average service level per team."""
-    rows = db_session.execute(
-        text(
-            "SELECT * FROM t_RoundCosts "
-            "WHERE SessionID = :session_id "
-            "AND (TenantID = :tenant_id OR :tenant_id = 0)"
-        ),
-        {'session_id': str(session_id), 'tenant_id': tenant_id},
-    ).fetchall()
+    rows = _fetch_round_child_rows(
+        db_session, 't_RoundCosts', session_id, tenant_id
+    )
     totals = {}
     service_levels = {}
     for row in rows:
@@ -994,8 +1516,14 @@ def _cumulative_scores(db_session, session_id, tenant_id):
     return scores
 
 
-def compute_round(session_id, round_no, tenant_id=None):
+def compute_round(session_id, round_no, tenant_id=None, force=False):
     """Compute one round for every team, persist states/costs and scores.
+
+    When the scenario config has ``requireAllTeams`` enabled (as in the MIT
+    aligned ``classic_36`` scenario), every team with assigned members must
+    have submitted decisions for all four roles before the round can be
+    computed. Passing ``force=True`` bypasses the readiness check. Teams
+    without assigned members (for example facilitator demos) are not gated.
 
     Returns:
         List of per-team cost dicts (engine cost breakdown plus team metadata).
@@ -1013,43 +1541,57 @@ def compute_round(session_id, round_no, tenant_id=None):
         if round_no < 1:
             raise ValueError('invalid_round_no')
 
+        status_value = str(
+            _field(session_data, 'Status', 'status', default='') or ''
+        ).strip().lower()
+        if status_value == 'paused':
+            raise ValueError('session_paused')
+        if status_value == 'completed':
+            raise ValueError('session_completed')
+
         config = _load_scenario_config(db_session, session_data, actual_tenant)
         total_rounds = _total_rounds(config)
         teams = _teams_for_session(db_session, session_id, actual_tenant)
 
+        if not force:
+            readiness = _round_readiness(
+                db_session, session_id, round_no, actual_tenant, teams, config
+            )
+            if readiness['require_all_teams'] and not readiness['ready']:
+                raise ValueError('not_all_teams_submitted')
+
+        round_row = _fetch_round_row(
+            db_session, session_id, round_no, actual_tenant
+        )
+        if round_row is None:
+            round_row = _ensure_round(
+                db_session, session_id, actual_tenant, round_no, status='Open'
+            )
+            round_data = round_row
+        else:
+            round_data = _row_to_dict(round_row) or {}
+        round_id = _field(round_data, 'RoundID', 'RoundId', 'round_id')
+
         # Idempotent recompute: clear snapshots/costs for this round first.
         for table in ('t_RoundCosts', 't_RoundStates'):
-            db_session.execute(
-                text(
-                    f"DELETE FROM {table} "
-                    "WHERE SessionID = :session_id AND RoundNo = :round_no "
-                    "AND (TenantID = :tenant_id OR :tenant_id = 0)"
-                ),
-                {
-                    'session_id': str(session_id),
-                    'round_no': round_no,
-                    'tenant_id': actual_tenant,
-                },
+            _delete_round_child_rows(
+                db_session, table, session_id, round_no, actual_tenant
             )
 
+        scenario_for_state = engine.normalize_scenario(config)
         per_team_costs = []
         for team in teams:
             team_id = team['team_id']
-            state_rows = db_session.execute(
-                text(
-                    "SELECT * FROM t_RoundStates "
-                    "WHERE SessionID = :session_id AND TeamID = :team_id "
-                    "AND RoundNo < :round_no "
-                    "AND (TenantID = :tenant_id OR :tenant_id = 0) "
-                    "ORDER BY RoundNo DESC"
-                ),
-                {
-                    'session_id': str(session_id),
-                    'team_id': team_id,
-                    'round_no': round_no,
-                    'tenant_id': actual_tenant,
-                },
-            ).fetchall()
+            state_rows = _fetch_round_child_rows(
+                db_session,
+                't_RoundStates',
+                session_id,
+                actual_tenant,
+                team_id=team_id,
+                round_lt=round_no,
+                order_desc=True,
+                limit=1,
+            )
             state = None
             if state_rows:
                 state_data = _row_to_dict(state_rows[0])
@@ -1061,6 +1603,22 @@ def compute_round(session_id, round_no, tenant_id=None):
                     state = None
             if state is None:
                 state = engine.init_state(config)
+            else:
+                # Keep scenario-driven settings (lead times, costs, shock)
+                # in sync with the session scenario/overrides so facilitator
+                # shock injections apply to in-progress games.
+                current_scenario = state.get('scenario')
+                if isinstance(current_scenario, dict):
+                    migrated = dict(scenario_for_state)
+                    # Preserve a legacy persisted scenario baseline if present
+                    # but override shock config with the live config.
+                    migrated['shock'] = scenario_for_state['shock']
+                    migrated['base_demand'] = scenario_for_state['base_demand']
+                    migrated['holding_cost'] = scenario_for_state['holding_cost']
+                    migrated['backlog_cost'] = scenario_for_state['backlog_cost']
+                    state['scenario'] = migrated
+                else:
+                    state['scenario'] = dict(scenario_for_state)
 
             state = _apply_round_decisions(
                 db_session, state, session_id, team_id, round_no, actual_tenant
@@ -1080,6 +1638,7 @@ def compute_round(session_id, round_no, tenant_id=None):
                     ),
                     (('TenantID', 'TenantId'), actual_tenant),
                     (('SessionID', 'SessionId'), str(session_id)),
+                    (('RoundID', 'RoundId'), round_id),
                     (('TeamID', 'TeamId'), team_id),
                     (('RoundNo', 'RoundNumber'), round_no),
                     (
@@ -1101,6 +1660,7 @@ def compute_round(session_id, round_no, tenant_id=None):
                     ),
                     (('TenantID', 'TenantId'), actual_tenant),
                     (('SessionID', 'SessionId'), str(session_id)),
+                    (('RoundID', 'RoundId'), round_id),
                     (('TeamID', 'TeamId'), team_id),
                     (('RoundNo', 'RoundNumber'), round_no),
                     (
@@ -1181,6 +1741,8 @@ def compute_round(session_id, round_no, tenant_id=None):
                             float(score['service_level']),
                         ),
                         (('Rank',), int(rank)),
+                        (('RoundID', 'RoundId'), round_id),
+                        (('ScoreJson', 'ScoreJSON'), _dumps(score)),
                     ],
                     "SessionID = :session_id AND TeamID = :team_id "
                     "AND (TenantID = :tenant_id OR :tenant_id = 0)",
@@ -1205,6 +1767,7 @@ def compute_round(session_id, round_no, tenant_id=None):
                         (('TenantID', 'TenantId'), actual_tenant),
                         (('SessionID', 'SessionId'), str(session_id)),
                         (('TeamID', 'TeamId'), tid),
+                        (('RoundID', 'RoundId'), round_id),
                         (
                             ('TotalCost', 'total_cost'),
                             float(score['total_cost']),
@@ -1214,21 +1777,13 @@ def compute_round(session_id, round_no, tenant_id=None):
                             float(score['service_level']),
                         ),
                         (('Rank',), int(rank)),
+                        (('ScoreJson', 'ScoreJSON'), _dumps(score)),
                     ],
                 )
 
         # Mark computed round complete and advance/open the next round.
-        _update_row(
-            db_session,
-            't_Rounds',
-            [(('Status',), 'Completed')],
-            "SessionID = :session_id AND RoundNo = :round_no "
-            "AND (TenantID = :tenant_id OR :tenant_id = 0)",
-            {
-                'session_id': str(session_id),
-                'round_no': round_no,
-                'tenant_id': actual_tenant,
-            },
+        _set_round_status(
+            db_session, session_id, round_no, actual_tenant, 'Completed'
         )
 
         if round_no < total_rounds:
@@ -1260,6 +1815,11 @@ def compute_round(session_id, round_no, tenant_id=None):
                 {'session_id': str(session_id), 'tenant_id': actual_tenant},
             )
 
+        _maybe_rotate_roles(
+            db_session, session_id, actual_tenant, teams, config, round_no,
+            total_rounds,
+        )
+
         db_session.commit()
         return per_team_costs
     except Exception:
@@ -1276,18 +1836,9 @@ def get_session(session_id, tenant_id=None):
             db_session, session_id, tenant_id
         )
         summary = _session_dict(session_data)
-        round_row = db_session.execute(
-            text(
-                "SELECT * FROM t_Rounds "
-                "WHERE SessionID = :session_id AND RoundNo = :round_no "
-                "AND (TenantID = :tenant_id OR :tenant_id = 0)"
-            ),
-            {
-                'session_id': str(session_id),
-                'round_no': summary['current_round'],
-                'tenant_id': actual_tenant,
-            },
-        ).first()
+        round_row = _fetch_round_row(
+            db_session, session_id, summary['current_round'], actual_tenant
+        )
         summary['round'] = _round_dict(round_row) if round_row else None
         summary['teams'] = _teams_for_session(
             db_session, session_id, actual_tenant
@@ -1297,12 +1848,355 @@ def get_session(session_id, tenant_id=None):
                 db_session, session_data, actual_tenant
             )
             summary['total_rounds'] = _total_rounds(config)
+            summary['require_all_teams'] = _flag(
+                config.get(
+                    'requireAllTeams',
+                    config.get('require_all_teams', False),
+                ),
+                default=False,
+            )
+            summary['role_rotation'] = config.get(
+                'roleRotation', config.get('role_rotation', False)
+            )
+            normalized = engine.normalize_scenario(config)
+            summary['shock'] = normalized.get('shock')
         except LookupError:
             summary['total_rounds'] = None
         return summary
     except Exception:
         _rollback_quietly(db_session)
         raise
+
+
+def pause_session(session_id, tenant_id=None):
+    """Pause a running session (facilitator control)."""
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        session_data, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        status_value = str(
+            _field(session_data, 'Status', 'status', default='') or ''
+        ).strip().lower()
+        if status_value != 'running':
+            raise ValueError('session_not_running')
+        _update_row(
+            db_session,
+            't_GameSessions',
+            [(('Status',), 'Paused')],
+            "SessionID = :session_id "
+            "AND (TenantID = :tenant_id OR :tenant_id = 0)",
+            {'session_id': str(session_id), 'tenant_id': actual_tenant},
+        )
+        db_session.commit()
+        return get_session(session_id, tenant_id=tenant_id)
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+
+
+def resume_session(session_id, tenant_id=None):
+    """Resume a paused session (facilitator control)."""
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        session_data, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        status_value = str(
+            _field(session_data, 'Status', 'status', default='') or ''
+        ).strip().lower()
+        if status_value != 'paused':
+            raise ValueError('session_not_paused')
+        _update_row(
+            db_session,
+            't_GameSessions',
+            [(('Status',), 'Running')],
+            "SessionID = :session_id "
+            "AND (TenantID = :tenant_id OR :tenant_id = 0)",
+            {'session_id': str(session_id), 'tenant_id': actual_tenant},
+        )
+        db_session.commit()
+        return get_session(session_id, tenant_id=tenant_id)
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+
+
+def inject_shock(session_id, round_no, units, tenant_id=None):
+    """Inject/override a demand shock at *round_no* for a session."""
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        session_data, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        status_value = str(
+            _field(session_data, 'Status', 'status', default='') or ''
+        ).strip().lower()
+        if status_value == 'completed':
+            raise ValueError('session_completed')
+        if round_no is None:
+            round_no = _field(
+                session_data, 'CurrentRound', 'current_round', default=1
+            )
+        if isinstance(round_no, bool):
+            raise ValueError('invalid_round_no')
+        try:
+            round_no = int(round_no)
+        except (TypeError, ValueError):
+            raise ValueError('invalid_round_no')
+        if round_no < 1:
+            raise ValueError('invalid_round_no')
+        if isinstance(units, bool):
+            raise ValueError('invalid_shock_units')
+        try:
+            numeric_units = float(units)
+        except (TypeError, ValueError):
+            raise ValueError('invalid_shock_units')
+        if numeric_units < 0:
+            raise ValueError('invalid_shock_units')
+        if numeric_units.is_integer():
+            numeric_units = int(numeric_units)
+
+        override = dict(_session_config_override(session_data) or {})
+        demand_override = dict(override.get('demand') or {})
+        demand_override['shockRound'] = round_no
+        demand_override['shockUnits'] = numeric_units
+        override['demand'] = demand_override
+        _SESSION_CONFIG_FALLBACK[str(session_id)] = override
+        _update_row(
+            db_session,
+            't_GameSessions',
+            [(('ConfigJson', 'ConfigJSON'), _dumps(override))],
+            "SessionID = :session_id "
+            "AND (TenantID = :tenant_id OR :tenant_id = 0)",
+            {'session_id': str(session_id), 'tenant_id': actual_tenant},
+        )
+        db_session.commit()
+        summary = get_session(session_id, tenant_id=tenant_id)
+        summary['shock'] = {
+            'round': round_no,
+            'units': numeric_units,
+        }
+        return summary
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+
+
+def end_session(session_id, tenant_id=None):
+    """End a running/paused session early."""
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        session_data, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        status_value = str(
+            _field(session_data, 'Status', 'status', default='') or ''
+        ).strip().lower()
+        if status_value in ('draft', 'completed'):
+            raise ValueError('session_not_running')
+        _update_row(
+            db_session,
+            't_GameSessions',
+            [
+                (('Status',), 'Completed'),
+                (
+                    ('EndedAt', 'EndTime'),
+                    'CURRENT_TIMESTAMP',
+                    True,
+                ),
+            ],
+            "SessionID = :session_id "
+            "AND (TenantID = :tenant_id OR :tenant_id = 0)",
+            {'session_id': str(session_id), 'tenant_id': actual_tenant},
+        )
+        db_session.commit()
+        return get_session(session_id, tenant_id=tenant_id)
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+
+
+def get_participant_state_and_history(
+    session_id, team_id, role, tenant_id=None
+):
+    """Return one participant role's visible state and round history.
+
+    Server-side visibility: only the caller's own role state is returned.
+    The query is schema-tolerant (legacy SessionID/RoundNo or normalized
+    RoundID join layout).
+    """
+    from app.core import database
+    db_session = database.get_db()
+    states_by_round = {}
+    costs_by_round = {}
+    try:
+        _, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        state_rows = _fetch_round_child_rows(
+            db_session,
+            't_RoundStates',
+            session_id,
+            actual_tenant,
+            team_id=str(team_id),
+        )
+        cost_rows = _fetch_round_child_rows(
+            db_session,
+            't_RoundCosts',
+            session_id,
+            actual_tenant,
+            team_id=str(team_id),
+        )
+        for row in state_rows:
+            data = _row_to_dict(row) or {}
+            try:
+                round_no = int(
+                    _field(
+                        data, 'RoundNo', 'RoundNumber', 'round_no',
+                        default=0,
+                    )
+                    or 0
+                )
+            except (TypeError, ValueError):
+                continue
+            state = _parse_json(
+                _field(data, 'StateJson', 'StateJSON', 'state_json'), None
+            )
+            if isinstance(state, dict):
+                states_by_round[round_no] = state
+
+        for row in cost_rows:
+            data = _row_to_dict(row) or {}
+            try:
+                round_no = int(
+                    _field(
+                        data, 'RoundNo', 'RoundNumber', 'round_no',
+                        default=0,
+                    )
+                    or 0
+                )
+            except (TypeError, ValueError):
+                continue
+            cost = _cost_breakdown_from_row(row)
+            costs_by_round[round_no] = cost.get('total_cost', 0.0)
+
+        def _role_state(state):
+            roles = state.get('roles') if isinstance(state, dict) else None
+            if not isinstance(roles, dict):
+                return {}
+            for key, value in roles.items():
+                if str(key).lower() == str(role).lower():
+                    return value if isinstance(value, dict) else {}
+            return {}
+
+        latest_state = {}
+        if states_by_round:
+            latest_round = max(states_by_round)
+            latest_state = _role_state(states_by_round[latest_round])
+
+        def _last(seq, default=0):
+            if isinstance(seq, list) and seq:
+                return seq[-1]
+            return default
+
+        history = []
+        for round_no in sorted(states_by_round):
+            if round_no < 1:
+                continue
+            state = states_by_round[round_no]
+            role_state = _role_state(state)
+            order = role_state.get('last_order')
+            if order is None:
+                order = _last(role_state.get('orders'), 0)
+            inventory = _last(role_state.get('inventory_history'), 0)
+            if not role_state.get('inventory_history'):
+                inventory = _field(role_state, 'inventory', default=0)
+            backlog = _last(role_state.get('backlog_history'), 0)
+            if not role_state.get('backlog_history'):
+                backlog = _field(role_state, 'backlog', default=0)
+
+            cost = None
+            cost_history = state.get('costs_by_round')
+            if isinstance(cost_history, list):
+                for entry in reversed(cost_history):
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_round = entry.get('round')
+                    if entry_round is None or int(entry_round) == round_no:
+                        by_role = entry.get('by_role')
+                        if isinstance(by_role, dict):
+                            role_cost = None
+                            for key, value in by_role.items():
+                                if str(key).lower() == str(role).lower():
+                                    role_cost = value
+                                    break
+                            if isinstance(role_cost, dict):
+                                cost = role_cost.get('total_cost')
+                        if cost is None:
+                            cost = entry.get('total_cost')
+                        break
+            if cost is None:
+                cost = costs_by_round.get(round_no, 0.0)
+            history.append({
+                'round': round_no,
+                'order': order if order is not None else 0,
+                'inventory': inventory,
+                'backlog': backlog,
+                'cost': cost,
+            })
+
+        return {
+            'inventory': _field(latest_state, 'inventory', default=0),
+            'backlog': _field(latest_state, 'backlog', default=0),
+            'last_inbound': _field(
+                latest_state, 'inflow', 'last_inflow', default=0
+            ),
+            'history': history,
+            'already_submitted': False,
+            'submitted_qty': None,
+        }
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+
+
+def get_participant_current_decision(
+    session_id, team_id, role, round_no, tenant_id=None
+):
+    """Return ``(already_submitted, qty)`` for the caller's own role."""
+    if not round_no or int(round_no) < 1:
+        return False, None
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        _, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        rows = _fetch_round_child_rows(
+            db_session,
+            't_Decisions',
+            session_id,
+            actual_tenant,
+            team_id=str(team_id),
+            round_no=int(round_no),
+        )
+        for row in rows:
+            decision = _decision_dict(row)
+            decision_role = decision.get('role')
+            if (
+                decision_role is not None
+                and str(decision_role).lower() == str(role).lower()
+            ):
+                return True, decision.get('order_qty')
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+    return False, None
 
 
 def get_leaderboard(session_id, tenant_id=None):
@@ -1384,20 +2278,25 @@ def get_leaderboard(session_id, tenant_id=None):
 
 
 def get_round_chart_data(session_id, tenant_id=None):
-    """Return structured Chart.js series for round costs and service levels."""
+    """Return structured Chart.js series for round costs, service levels,
+    order/demand history and bullwhip variance ratios.
+    """
     from app.core import database
     db_session = database.get_db()
     try:
-        _, actual_tenant = _load_session_row(db_session, session_id, tenant_id)
+        session_data, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
         teams = _teams_for_session(db_session, session_id, actual_tenant)
-        cost_rows = db_session.execute(
-            text(
-                "SELECT * FROM t_RoundCosts "
-                "WHERE SessionID = :session_id "
-                "AND (TenantID = :tenant_id OR :tenant_id = 0)"
-            ),
-            {'session_id': str(session_id), 'tenant_id': actual_tenant},
-        ).fetchall()
+        try:
+            scenario = engine.normalize_scenario(
+                _load_scenario_config(db_session, session_data, actual_tenant)
+            )
+        except LookupError:
+            scenario = engine.normalize_scenario({})
+        cost_rows = _fetch_round_child_rows(
+            db_session, 't_RoundCosts', session_id, actual_tenant
+        )
 
         round_set = set()
         cost_map = {}
@@ -1414,8 +2313,68 @@ def get_round_chart_data(session_id, tenant_id=None):
             round_set.add(round_no)
             cost_map[(str(team_id), round_no)] = _cost_breakdown_from_row(row)
 
+        # Latest saved state per team gives orders vs demand history for the
+        # bullwhip chart.
+        latest_state_by_team = {}
+        state_rows = _fetch_round_child_rows(
+            db_session, 't_RoundStates', session_id, actual_tenant
+        )
+        for row in state_rows:
+            data = _row_to_dict(row) or {}
+            team_id = _field(data, 'TeamID', 'TeamId', 'team_id')
+            if team_id is None:
+                continue
+            try:
+                round_no = int(
+                    _field(
+                        data, 'RoundNo', 'RoundNumber', 'round_no',
+                        default=0,
+                    )
+                    or 0
+                )
+            except (TypeError, ValueError):
+                round_no = 0
+            team_key = str(team_id)
+            previous = latest_state_by_team.get(team_key)
+            if previous is None or round_no >= previous[0]:
+                state = _parse_json(
+                    _field(
+                        data, 'StateJson', 'StateJSON', 'state_json'
+                    ),
+                    None,
+                )
+                if isinstance(state, dict):
+                    latest_state_by_team[team_key] = (round_no, state)
+
+        # Per-role order history from t_Decisions + t_Rounds.
+        decision_rows = _fetch_round_child_rows(
+            db_session, 't_Decisions', session_id, actual_tenant
+        )
+        decisions_by_team = {}
+        for row in decision_rows:
+            decision = _decision_dict(row)
+            team_id = decision.get('team_id')
+            role = _canonical_role(decision.get('role'))
+            if team_id is None or role is None:
+                continue
+            try:
+                round_no = int(decision.get('round_no') or 0)
+            except (TypeError, ValueError):
+                round_no = 0
+            if round_no < 1:
+                continue
+            try:
+                qty = float(decision.get('order_qty') or 0)
+            except (TypeError, ValueError):
+                qty = 0.0
+            decisions_by_team.setdefault(str(team_id), {}).setdefault(
+                round_no, {}
+            )[role] = qty
+
         rounds = sorted(round_set)
         datasets = []
+        order_demand = {}
+        bullwhip_teams = {}
         for team in teams:
             team_id = team['team_id']
             holding = []
@@ -1437,6 +2396,110 @@ def get_round_chart_data(session_id, tenant_id=None):
                 service.append(values['service_level'])
                 running += values['total_cost']
                 cumulative.append(running)
+
+            state = latest_state_by_team.get(team_id, (0, None))[1]
+            history = state.get('history') if isinstance(state, dict) else []
+            if not isinstance(history, list):
+                history = []
+            od_rounds = []
+            orders_total = []
+            history_orders_by_role = {role: [] for role in engine.ROLES}
+            history_demand = []
+            for index, entry in enumerate(history, start=1):
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    entry_round = int(entry.get('round', index))
+                except (TypeError, ValueError):
+                    entry_round = index
+                od_rounds.append(entry_round)
+                orders_placed = entry.get('orders_placed') or {}
+                if not isinstance(orders_placed, dict):
+                    orders_placed = {}
+                total_order = 0.0
+                for role in engine.ROLES:
+                    role_qty = orders_placed.get(role, 0) or 0
+                    try:
+                        role_qty = float(role_qty)
+                    except (TypeError, ValueError):
+                        role_qty = 0.0
+                    history_orders_by_role[role].append(role_qty)
+                    total_order += role_qty
+                orders_total.append(total_order)
+                try:
+                    history_demand.append(
+                        float(entry.get('customer_demand', 0) or 0)
+                    )
+                except (TypeError, ValueError):
+                    history_demand.append(0.0)
+
+            debrief_rounds = sorted(set(rounds) | set(od_rounds))
+            if not debrief_rounds:
+                debrief_rounds = list(range(1, len(od_rounds) + 1))
+            team_decisions = decisions_by_team.get(str(team_id), {})
+            has_decisions = bool(team_decisions)
+            orders_by_role = {role: [] for role in engine.ROLES}
+            demand_series = []
+            for round_no in debrief_rounds:
+                for role in engine.ROLES:
+                    if has_decisions:
+                        value = team_decisions.get(round_no, {}).get(role, 0.0)
+                    else:
+                        try:
+                            idx = od_rounds.index(round_no)
+                        except ValueError:
+                            idx = round_no - 1
+                        source = history_orders_by_role.get(role) or []
+                        value = source[idx] if 0 <= idx < len(source) else 0.0
+                    orders_by_role[role].append(float(value or 0.0))
+                demand_value = engine._customer_demand(scenario, round_no)
+                demand_series.append(float(demand_value or 0.0))
+            role_totals = [
+                sum(orders_by_role[role][idx]
+                    for role in engine.ROLES)
+                for idx in range(len(debrief_rounds))
+            ]
+
+            demand_variance = (
+                float(pvariance(demand_series))
+                if len(demand_series) > 1 else 0.0
+            )
+            bullwhip_ratio = {}
+            role_variances = {}
+            for role in engine.ROLES:
+                series = orders_by_role.get(role) or []
+                role_var = (
+                    float(pvariance(series)) if len(series) > 1 else 0.0
+                )
+                role_variances[role] = role_var
+                bullwhip_ratio[role] = (
+                    role_var / demand_variance
+                    if demand_variance > 0 else 0.0
+                )
+
+            order_demand[team_id] = {
+                'team_id': team_id,
+                'team_name': team['name'],
+                'color_hex': team.get('color_hex'),
+                'rounds': debrief_rounds,
+                'labels': [f'Round {r}' for r in debrief_rounds],
+                'orders': role_totals,
+                'demand': demand_series,
+                'orders_by_role': orders_by_role,
+                'bullwhip_ratio': bullwhip_ratio,
+                'demand_variance': demand_variance,
+            }
+            bullwhip_teams[team_id] = {
+                'team_id': team_id,
+                'team_name': team['name'],
+                'color_hex': team.get('color_hex'),
+                'rounds': debrief_rounds,
+                'orders_by_role': orders_by_role,
+                'demand': demand_series,
+                'ratios': bullwhip_ratio,
+                'variances': role_variances,
+                'demand_variance': demand_variance,
+            }
             datasets.append({
                 'label': team['name'],
                 'team_id': team_id,
@@ -1447,6 +2510,10 @@ def get_round_chart_data(session_id, tenant_id=None):
                 'backlog_cost': backlog,
                 'service_level': service,
                 'cumulative_cost': cumulative,
+                'orders': role_totals,
+                'demand': demand_series,
+                'orders_by_role': orders_by_role,
+                'bullwhip_ratio': bullwhip_ratio,
             })
 
         return {
@@ -1455,6 +2522,11 @@ def get_round_chart_data(session_id, tenant_id=None):
             'labels': [f'Round {round_no}' for round_no in rounds],
             'datasets': datasets,
             'teams': teams,
+            'order_demand': order_demand,
+            'bullwhip': {
+                'roles': list(engine.ROLES),
+                'teams': bullwhip_teams,
+            },
         }
     except Exception:
         _rollback_quietly(db_session)

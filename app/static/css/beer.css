@@ -1,0 +1,101 @@
+/* Beer Game UI styles (no CDN) */
+
+:root {
+  --beer-card-border: rgba(0, 0, 0, 0.08);
+}
+
+body {
+  min-height: 100vh;
+}
+
+/* KPI cards: transparent, responsive and filter-friendly (MRP v57 UI). */
+.kpi-card {
+  background: transparent !important;
+  border: 1px solid var(--beer-card-border);
+  border-radius: 0.75rem;
+  padding: 1rem 1.15rem;
+  height: 100%;
+  box-shadow: none;
+}
+
+.kpi-card .kpi-label {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--bs-secondary-color, #6c757d);
+  margin-bottom: 0.35rem;
+}
+
+.kpi-card .kpi-value {
+  font-size: 1.55rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+/* Sticky table headers (MRP §2) */
+.table-sticky {
+  border-collapse: separate;
+  border-spacing: 0;
+  margin-bottom: 0;
+}
+
+.table-sticky thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bs-body-bg, #ffffff);
+  box-shadow: inset 0 -1px 0 var(--bs-border-color, #dee2e6);
+  white-space: nowrap;
+}
+
+.table-sticky-wrap {
+  max-height: 420px;
+  overflow: auto;
+  border: 1px solid var(--beer-card-border);
+  border-radius: 0.5rem;
+}
+
+.chart-box {
+  position: relative;
+  height: 300px;
+  width: 100%;
+}
+
+.live-dot {
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: #198754;
+  margin-inline-end: 0.35rem;
+  animation: live-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.session-card .card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.team-color-dot {
+  display: inline-block;
+  width: 0.75rem;
+  height: 0.75rem;
+  border-radius: 50%;
+  margin-inline-end: 0.4rem;
+  vertical-align: middle;
+}
+
+@media (max-width: 575.98px) {
+  .kpi-card .kpi-value {
+    font-size: 1.3rem;
+  }
+  .chart-box {
+    height: 240px;
+  }
+}

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="{{ lang }}" dir="{{ direction }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ beer_title }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename=('vendor/bootstrap/bootstrap.rtl.min.css' if direction == 'rtl' else 'vendor/bootstrap/bootstrap.min.css')) }}">
+</head>
+<body class="bg-light">
+  <main class="container min-vh-100 d-flex align-items-center justify-content-center py-4">
+    <section class="card shadow-sm border-0" style="width: min(28rem, 100%);">
+      <div class="card-body p-4 text-center">
+        <h1 class="h3 mb-2">{{ beer_title }}</h1>
+        <p class="text-muted small mb-4">
+          {{ current_user.full_name or current_user.email }}
+        </p>
+        <div class="d-grid gap-2">
+          <a class="btn btn-primary" href="{{ url_for('beer_game.sessions_list') }}">{{ beer_title }}</a>
+          <a class="btn btn-outline-secondary" href="{{ url_for('auth.logout') }}">{{ logout_label }}</a>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

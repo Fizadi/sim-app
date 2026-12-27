@@ -217,3 +217,58 @@ def test_score_team_aggregates_costs_and_service_level():
     assert score["service_level"] == pytest.approx(0.7)
     assert score["rank_inputs"]["total_cost"] == pytest.approx(30.0)
     assert score["rank_inputs"]["average_cost_per_round"] == pytest.approx(15.0)
+
+
+def test_two_delay_lead_times_for_orders_and_shipments():
+    scenario = {
+        "rounds": 6,
+        "orderLeadTime": 2,
+        "shipLeadTime": 2,
+        "base_demand": 4,
+        "holdingCost": 0.5,
+        "backlogCost": 1.0,
+        "initial_inventory": 100,
+        "initial_pipeline": [0, 0],
+    }
+    state = init_state(scenario)
+    assert state["scenario"]["order_lead_time"] == 2
+    assert state["scenario"]["ship_lead_time"] == 2
+    assert state["scenario"]["lead_time"] == 2
+
+    costs = []
+    for round_no in range(1, 7):
+        orders = {role: 0 for role in ROLES}
+        if round_no == 1:
+            orders["Retailer"] = 7
+        state, cost = _run_round(state, round_no, orders)
+        costs.append(cost)
+
+    # Order placed by Retailer in round 1 arrives as Wholesaler demand in
+    # round 1 + orderLeadTime = 3 (and not in round 2).
+    assert costs[1]["demand"]["Wholesaler"] == 0
+    assert costs[2]["demand"]["Wholesaler"] == 7
+    # Wholesaler dispatches the 7 units in round 3; they arrive at Retailer
+    # in round 3 + shipLeadTime = 5 (and not in round 4).
+    assert costs[2]["fulfilled"]["Wholesaler"] == 7
+    assert costs[3]["inflow"]["Retailer"] == 0
+    assert costs[4]["inflow"]["Retailer"] == 7
+
+
+def test_mit_camel_case_demand_step_config():
+    scenario = {
+        "rounds": 7,
+        "roles": list(ROLES),
+        "orderLeadTime": 2,
+        "shipLeadTime": 2,
+        "holdingCost": 0.5,
+        "backlogCost": 1.0,
+        "demand": {"base": 4, "shockRound": 5, "shockUnits": 8},
+    }
+    state = init_state(scenario)
+    demands = []
+    for round_no in range(1, 8):
+        state, cost = _run_round(state, round_no, {role: 4 for role in ROLES})
+        demands.append(cost["customer_demand"])
+    assert demands == [4, 4, 4, 4, 8, 8, 8]
+    assert state["scenario"]["holding_cost"] == pytest.approx(0.5)
+    assert state["scenario"]["backlog_cost"] == pytest.approx(1.0)

@@ -4,9 +4,9 @@ import os
 import secrets
 
 from dotenv import load_dotenv
-from flask import Flask, redirect, session, url_for
+from flask import Flask, redirect, render_template, session, url_for
 from flask_cors import CORS
-from flask_login import LoginManager
+from flask_login import LoginManager, current_user
 
 # Flask-Babel 2.0 imports Flask's old locked_cached_property helper, which was
 # removed in Flask 3.1. Provide a compatible alias before importing Flask-Babel.
@@ -90,6 +90,7 @@ def create_app(config_name=None) -> Flask:
         app.debug = True
         app.config['DEBUG'] = True
         app.config['TEMPLATES_AUTO_RELOAD'] = True
+        app.config['SESSION_COOKIE_SECURE'] = False
         app.jinja_env.auto_reload = True
 
     # Database engine (Flask-SQLAlchemy) with pool_pre_ping=True.
@@ -104,7 +105,11 @@ def create_app(config_name=None) -> Flask:
 
     @login_manager.user_loader
     def _load_user(user_id):
-        return None
+        try:
+            from app.modules.auth.service import load_user_by_id
+            return load_user_by_id(user_id)
+        except Exception:
+            return None
 
     # Flask-Babel: locale from session['lang'], default 'fa'.
     app.config.setdefault('BABEL_DEFAULT_LOCALE', 'fa')
@@ -139,6 +144,23 @@ def create_app(config_name=None) -> Flask:
 
     @app.route('/')
     def index():
-        return redirect(url_for('auth.login'))
+        if not getattr(current_user, 'is_authenticated', False):
+            return redirect(url_for('auth.login'))
+        from app.core.translation import get_translation
+        lang = session.get('lang') or 'fa'
+        direction = (
+            'rtl' if str(lang).strip().lower().startswith('fa') else 'ltr'
+        )
+        fallback_title = 'بازی آبجو' if direction == 'rtl' else 'Beer Game'
+        fallback_logout = 'خروج' if direction == 'rtl' else 'Logout'
+        return render_template(
+            'home.html',
+            lang=lang,
+            direction=direction,
+            beer_title=get_translation('sim.beer.title', fallback_title),
+            logout_label=get_translation(
+                'sim.beer.actions.logout', fallback_logout
+            ),
+        )
 
     return app

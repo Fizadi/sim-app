@@ -857,12 +857,14 @@ def session_play(session_id):
     if not team_name:
         team_name = ''
 
-    state_info = _participant_state_and_history(
+    state_info = game_service.get_participant_state_and_history(
         session_id, team_id, role, tenant_id
     )
     current_round = summary.get('current_round') or 0
-    already_submitted, submitted_qty = _participant_current_decision(
-        session_id, team_id, role, current_round, tenant_id
+    already_submitted, submitted_qty = (
+        game_service.get_participant_current_decision(
+            session_id, team_id, role, current_round, tenant_id
+        )
     )
     state_info['already_submitted'] = already_submitted
     state_info['submitted_qty'] = submitted_qty
