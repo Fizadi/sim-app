@@ -457,6 +457,9 @@ def get_board_data(
         session_data, actual_tenant = game_service._load_session_row(
             db_session, session_id, tenant_id
         )
+        game_service._maybe_expire_session(
+            db_session, session_data, actual_tenant
+        )
         summary = game_service._session_dict(session_data)
         try:
             config = game_service._load_scenario_config(
@@ -608,6 +611,16 @@ def get_board_data(
             ),
             default=False,
         )
+        round_info = {}
+        try:
+            round_row = game_service._fetch_round_row(
+                db_session, session_id, display_round, actual_tenant
+            )
+            if round_row is not None:
+                round_info = game_service._round_dict(round_row)
+        except Exception:
+            round_info = {}
+
         board = {
             'session_id': str(summary.get('session_id') or session_id),
             'status': summary.get('status'),
@@ -629,6 +642,16 @@ def get_board_data(
             'viewer_role': own_role,
             'participant': bool(participant),
             'teams': built_teams,
+            'session_date_key': summary.get('session_date_key'),
+            'start_time_local': summary.get('start_time_local'),
+            'per_round_seconds': summary.get('per_round_seconds'),
+            'scheduled_end_utc': summary.get('scheduled_end_utc'),
+            'server_now_utc': summary.get('server_now_utc'),
+            'time_zone_iana': summary.get('time_zone_iana'),
+            'time_zone_label': summary.get('time_zone_label'),
+            'round_deadline_utc': round_info.get('deadline_utc'),
+            'round_opened_at': round_info.get('opened_at'),
+            'round_duration_seconds': round_info.get('duration_seconds'),
         }
         if not participant:
             board['readiness'] = game_service._round_readiness(

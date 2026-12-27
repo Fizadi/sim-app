@@ -222,6 +222,12 @@ def _session_dict_from_row(row):
     except (TypeError, ValueError):
         current_round = 0
     session_id = _field(data, 'SessionID', 'SessionId', 'session_id')
+    try:
+        timing = game_service._session_timing_fields(
+            data, _field(data, 'TenantID', 'tenant_id')
+        )
+    except Exception:
+        timing = {}
     return {
         'session_id': str(session_id) if session_id is not None else None,
         'tenant_id': _field(data, 'TenantID', 'tenant_id'),
@@ -233,7 +239,21 @@ def _session_dict_from_row(row):
         'status': _field(data, 'Status', 'status'),
         'current_round': current_round,
         'started_at': _field(data, 'StartedAt', 'started_at'),
+        **timing,
     }
+
+
+def _date_input_value(date_key):
+    try:
+        date_key = int(date_key)
+    except (TypeError, ValueError):
+        return str(date_key or '')
+    year = date_key // 10000
+    month = (date_key // 100) % 100
+    day = date_key % 100
+    if year < 1900 or month < 1 or month > 12 or day < 1 or day > 31:
+        return str(date_key)
+    return f'{year:04d}-{month:02d}-{day:02d}'
 
 
 def _scenario_options(tenant_id):
@@ -408,11 +428,33 @@ def session_new():
         normalized_lang, BEER_TRANSLATIONS['en']
     )
 
+    from app.core.date_helpers import today_datekey
+    from app.core.tz import get_tenant_timezone
+
+    tenant_tz = get_tenant_timezone(tenant_id)
+    default_date_key = today_datekey(tz_name=tenant_tz)
+    default_date_input = _date_input_value(default_date_key)
     form_data = {
         'scenario_code': request.form.get('scenario_code', ''),
         'teams_count': request.form.get('teams_count', '2'),
         'name_en': request.form.get('name_en', ''),
         'name_fa': request.form.get('name_fa', ''),
+        'session_date_key': (
+            request.form.get('session_date_key') or default_date_input
+        ),
+        'start_time_local': (
+            request.form.get('start_time_local') or '09:00'
+        ),
+        'duration_minutes': (
+            request.form.get('duration_minutes')
+            if request.form.get('duration_minutes') is not None
+            else '600'
+        ),
+        'per_round_seconds': (
+            request.form.get('per_round_seconds')
+            if request.form.get('per_round_seconds') is not None
+            else '0'
+        ),
     }
     error = None
 
@@ -420,6 +462,12 @@ def session_new():
         scenario_code = (form_data['scenario_code'] or '').strip()
         name_en = (form_data['name_en'] or '').strip()
         name_fa = (form_data['name_fa'] or '').strip()
+        session_date_value = (
+            form_data['session_date_key'] or ''
+        ).strip() or default_date_input
+        start_time_value = (
+            form_data['start_time_local'] or ''
+        ).strip() or '09:00'
         try:
             teams_count = int(form_data['teams_count'] or '2')
         except (TypeError, ValueError):
@@ -440,6 +488,10 @@ def session_new():
                     scenario_code=scenario_code,
                     name_en=name_en,
                     name_fa=name_fa,
+                    session_date_key=session_date_value,
+                    start_time_local=start_time_value,
+                    duration_minutes=form_data['duration_minutes'],
+                    per_round_seconds=form_data['per_round_seconds'],
                 )
                 team_pattern = fallbacks.get(
                     'sim.beer.default_team_name', 'Team {n}'
@@ -470,6 +522,8 @@ def session_new():
         form_data=form_data,
         error=error,
         tenant_id=tenant_id,
+        tenant_timezone=tenant_tz,
+        default_date_input=default_date_input,
     ), (400 if error and request.method == 'POST' else 200)
 
 
@@ -531,7 +585,11 @@ def session_dashboard(session_id):
     total_rounds = summary.get('total_rounds')
     if total_rounds is None:
         total_rounds = chart_rounds[-1] if chart_rounds else current_round
-    next_round_number = current_round if str(status).lower() == 'running' else None
+    next_round_number = (
+        current_round
+        if str(status).lower() in ('running', 'expired')
+        else None
+    )
 
     return render_template(
         'beer/session_dashboard.html',

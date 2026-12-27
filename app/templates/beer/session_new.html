@@ -68,6 +68,47 @@
             </div>
           </div>
 
+          <div class="row g-3 mb-3">
+            <div class="col-12 col-md-6">
+              <label class="form-label" for="session_date_key">
+                {{ get_translation('sim.beer.form.session_date', beer_fallbacks.get('sim.beer.form.session_date', 'Session date')) }}
+              </label>
+              <input type="date" class="form-control" id="session_date_key" name="session_date_key"
+                     value="{{ form_data.session_date_key }}" required>
+              <div class="form-text">
+                {{ get_translation('sim.beer.timing.local_time', beer_fallbacks.get('sim.beer.timing.local_time', 'Local time')) }}:
+                {{ tenant_timezone or 'Asia/Tehran' }}
+              </div>
+            </div>
+            <div class="col-12 col-md-6">
+              <label class="form-label" for="start_time_local">
+                {{ get_translation('sim.beer.form.start_time', beer_fallbacks.get('sim.beer.form.start_time', 'Start time (local)')) }}
+              </label>
+              <input type="time" class="form-control" id="start_time_local" name="start_time_local"
+                     value="{{ form_data.start_time_local or '09:00' }}">
+            </div>
+            <div class="col-12 col-md-6">
+              <label class="form-label" for="duration_minutes">
+                {{ get_translation('sim.beer.form.duration_minutes', beer_fallbacks.get('sim.beer.form.duration_minutes', 'Duration (minutes)')) }}
+              </label>
+              <input type="number" class="form-control" id="duration_minutes" name="duration_minutes"
+                     min="0" step="1" value="{{ form_data.duration_minutes if form_data.duration_minutes is not none else '600' }}">
+              <div class="form-text">
+                {{ get_translation('sim.beer.form.duration_hint', beer_fallbacks.get('sim.beer.form.duration_hint', '0 = no deadline')) }}
+              </div>
+            </div>
+            <div class="col-12 col-md-6">
+              <label class="form-label" for="per_round_seconds">
+                {{ get_translation('sim.beer.form.per_round_seconds', beer_fallbacks.get('sim.beer.form.per_round_seconds', 'Per-round timer (seconds)')) }}
+              </label>
+              <input type="number" class="form-control" id="per_round_seconds" name="per_round_seconds"
+                     min="0" step="1" value="{{ form_data.per_round_seconds if form_data.per_round_seconds is not none else '0' }}">
+              <div class="form-text">
+                {{ get_translation('sim.beer.form.per_round_hint', beer_fallbacks.get('sim.beer.form.per_round_hint', '0 = no per-round timer')) }}
+              </div>
+            </div>
+          </div>
+
           <div class="d-flex justify-content-end gap-2">
             <a class="btn btn-outline-secondary" href="{{ url_for('beer_game.sessions_list') }}">
               {{ get_translation('sim.beer.actions.back', beer_fallbacks['sim.beer.actions.back']) }}

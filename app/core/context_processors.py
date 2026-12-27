@@ -458,9 +458,33 @@ def _query_company_info(tenant_id):
 
 
 def inject_current_time():
-    """Inject current time for sidebar."""
+    """Inject current time, tenant-local time and date formatting helpers."""
+    from zoneinfo import ZoneInfo
+    from app.core.date_helpers import format_datekey, today_datekey
+    from app.core.tz import get_tenant_timezone, timezone_label
+
+    try:
+        tenant_id = session.get('tenant_id', 1)
+    except Exception:
+        tenant_id = 1
+    tz_name = get_tenant_timezone(tenant_id)
+    try:
+        local_now = datetime.now(ZoneInfo(tz_name))
+    except Exception:
+        tz_name = 'Asia/Tehran'
+        local_now = datetime.now(ZoneInfo(tz_name))
+    local_time = local_now.strftime('%H:%M:%S')
+    session_time = local_now.strftime('%Y-%m-%d %H:%M %Z')
     return {
-        'current_time': datetime.now().strftime('%H:%M:%S')
+        'current_time': datetime.now().strftime('%H:%M:%S'),
+        'format_datekey': format_datekey,
+        'today_datekey': today_datekey,
+        'current_session_time': session_time,
+        'tenant_timezone': tz_name,
+        'tenant_timezone_label': timezone_label(tz_name),
+        'timezone_label': timezone_label,
+        'tenant_local_time': local_time,
+        'tenant_local_datetime': local_now.strftime('%Y-%m-%d %H:%M:%S'),
     }
 
 

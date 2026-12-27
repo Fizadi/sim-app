@@ -12,7 +12,9 @@
 
 {% block content %}
 {% set status_key = (status or 'Draft')|lower %}
-{% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else ('bg-warning text-dark' if status_key == 'paused' else 'bg-primary')) %}
+{% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else ('bg-warning text-dark' if status_key == 'paused' else ('bg-danger' if status_key == 'expired' else 'bg-primary'))) %}
+{% set session_round = session_data.get('round') or {} %}
+{% set session_date_display = format_datekey(session_data.get('session_date_key'), lang) if session_data.get('session_date_key') else '' %}
 {% set next_key = 'sim.beer.dashboard.next_round_indicator' %}
 {% set next_pattern = get_translation(next_key, beer_fallbacks[next_key]) %}
 {% set next_text = next_pattern.replace('{round}', current_round|string).replace('{total}', (total_rounds or 0)|string) %}
@@ -38,7 +40,13 @@
      data-status="{{ status }}"
      data-current-round="{{ current_round }}"
      data-total-rounds="{{ total_rounds or 0 }}"
-     data-require-all-teams="{{ 'true' if require_all else 'false' }}">
+     data-require-all-teams="{{ 'true' if require_all else 'false' }}"
+     data-scheduled-end-utc="{{ session_data.get('scheduled_end_utc') or '' }}"
+     data-server-now-utc="{{ session_data.get('server_now_utc') or '' }}"
+     data-per-round-seconds="{{ session_data.get('per_round_seconds') or 0 }}"
+     data-round-deadline-utc="{{ session_round.get('deadline_utc') or '' }}"
+     data-round-duration-seconds="{{ session_round.get('duration_seconds') or 0 }}"
+     data-timezone="{{ session_data.get('time_zone_iana') or tenant_timezone or 'Asia/Tehran' }}">
 
   <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3">
     <div>
@@ -57,6 +65,32 @@
           <span class="live-dot"></span><span id="live-indicator-text">{{ get_translation('sim.beer.dashboard.live', beer_fallbacks['sim.beer.dashboard.live']) }}</span>
         </span>
       </div>
+      <div class="d-flex flex-wrap align-items-center gap-2 small mt-1 beer-session-timing">
+        {% if session_date_display %}
+        <span class="text-muted">{{ get_translation('sim.beer.timing.session_date', beer_fallbacks.get('sim.beer.timing.session_date', 'Session date')) }}:</span>
+        <span class="fw-semibold" id="session-date-display">{{ session_date_display }}</span>
+        {% endif %}
+        <span class="text-muted">{{ get_translation('sim.beer.timing.start_time', beer_fallbacks.get('sim.beer.timing.start_time', 'Start time')) }}:</span>
+        <span class="fw-semibold" id="session-start-time">{{ session_data.get('start_time_local') or '—' }}</span>
+        <span class="badge bg-light text-dark border" id="session-timezone-label">{{ session_data.get('time_zone_label') or timezone_label(session_data.get('time_zone_iana') or tenant_timezone or 'Asia/Tehran') }}</span>
+        <span class="badge bg-dark" id="session-countdown">Time left: --:--:--</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="session-expired-banner" class="alert alert-danger {% if status_key != 'expired' %}d-none{% endif %}" role="alert">
+    <strong>{{ get_translation('sim.beer.timing.session_expired', beer_fallbacks.get('sim.beer.timing.session_expired', 'Session expired')) }}</strong>
+    <span>{{ get_translation('sim.beer.timing.session_expired_hint', beer_fallbacks.get('sim.beer.timing.session_expired_hint', 'The scheduled deadline has passed. You can still compute rounds or extend the session.')) }}</span>
+  </div>
+
+  <div class="beer-round-timer mb-3 {% if not (session_data.get('per_round_seconds') or 0) %}d-none{% endif %}" id="round-timer">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 small">
+      <span class="fw-semibold" id="round-timer-text">
+        {{ get_translation('sim.beer.timing.round_remaining', beer_fallbacks.get('sim.beer.timing.round_remaining', 'Round {round} — {time} remaining')).replace('{round}', current_round|string).replace('{time}', '00:00') }}
+      </span>
+    </div>
+    <div class="progress mt-1" role="progressbar" aria-label="Round timer" style="height: 0.5rem;">
+      <div class="progress-bar bg-info" id="round-timer-progress" style="width: 100%;"></div>
     </div>
   </div>
 
@@ -65,8 +99,11 @@
       <button type="button" class="btn btn-primary {% if status_key != 'draft' %}d-none{% endif %}" id="btn-start-session">
         {{ get_translation('sim.beer.actions.start_session', beer_fallbacks['sim.beer.actions.start_session']) }}
       </button>
-      <button type="button" class="btn btn-success" id="btn-compute-round" {% if status_key != 'running' or gate_blocked %}disabled{% endif %}>
-        <span id="compute-round-label">{{ compute_label }}{% if status_key == 'running' and next_round_number %} {{ next_round_number }}{% endif %}</span>
+      <button type="button" class="btn btn-success" id="btn-compute-round" {% if status_key not in ('running', 'expired') or gate_blocked %}disabled{% endif %}>
+        <span id="compute-round-label">{{ compute_label }}{% if status_key in ('running', 'expired') and next_round_number %} {{ next_round_number }}{% endif %}</span>
+      </button>
+      <button type="button" class="btn btn-outline-warning {% if status_key == 'completed' %}d-none{% endif %}" id="btn-extend-session">
+        {{ get_translation('sim.beer.actions.extend_session', beer_fallbacks.get('sim.beer.actions.extend_session', 'Extend +15m')) }}
       </button>
       <button type="button" class="btn btn-warning {% if status_key != 'running' %}d-none{% endif %}" id="btn-pause-session">
         {{ get_translation('sim.beer.actions.pause_session', beer_fallbacks['sim.beer.actions.pause_session']) }}
@@ -454,8 +491,35 @@
     orderDemandChart: null,
     roleOrdersChart: null,
     varianceChart: null,
-    inventoryBacklogChart: null
+    inventoryBacklogChart: null,
+    scheduledEndUtcMs: parseUtcMs(root.dataset.scheduledEndUtc || ''),
+    serverOffsetMs: 0,
+    perRoundSeconds: Number(root.dataset.perRoundSeconds || 0),
+    roundDeadlineUtcMs: parseUtcMs(root.dataset.roundDeadlineUtc || ''),
+    roundDurationSeconds: Number(root.dataset.roundDurationSeconds || 0),
+    statusKey: String(root.dataset.status || 'Draft').toLowerCase()
   };
+
+  function parseUtcMs(value) {
+    if (!value) return null;
+    const raw = String(value).trim();
+    if (!raw) return null;
+    let normalized = raw;
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(raw) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) {
+      normalized = raw.replace(' ', 'T') + 'Z';
+    }
+    const ms = Date.parse(normalized);
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  function formatHms(totalSeconds) {
+    const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const hours = Math.floor(safe / 3600);
+    const minutes = Math.floor((safe % 3600) / 60);
+    const seconds = safe % 60;
+    const pad = function (n) { return String(n).padStart(2, '0'); };
+    return pad(hours) + ':' + pad(minutes) + ':' + pad(seconds);
+  }
 
   const alertBox = document.getElementById('dashboard-alert');
   const liveIndicator = document.getElementById('live-indicator');
@@ -485,7 +549,93 @@
     if (key === 'running') return 'badge bg-success';
     if (key === 'paused') return 'badge bg-warning text-dark';
     if (key === 'completed') return 'badge bg-primary';
+    if (key === 'expired') return 'badge bg-danger';
     return 'badge bg-secondary';
+  }
+
+  function applySessionTiming(sessionJson) {
+    if (!sessionJson) return;
+    if (Object.prototype.hasOwnProperty.call(sessionJson, 'scheduled_end_utc')) {
+      state.scheduledEndUtcMs = parseUtcMs(sessionJson.scheduled_end_utc || '');
+    }
+    if (sessionJson.server_now_utc) {
+      const serverNowMs = parseUtcMs(sessionJson.server_now_utc);
+      if (serverNowMs !== null) {
+        state.serverOffsetMs = serverNowMs - Date.now();
+      }
+    }
+    if (sessionJson.per_round_seconds !== undefined && sessionJson.per_round_seconds !== null) {
+      state.perRoundSeconds = Number(sessionJson.per_round_seconds || 0);
+    }
+    const round = sessionJson.round || {};
+    if (Object.prototype.hasOwnProperty.call(round, 'deadline_utc')) {
+      state.roundDeadlineUtcMs = parseUtcMs(round.deadline_utc || '');
+    }
+    if (round.duration_seconds !== undefined && round.duration_seconds !== null) {
+      state.roundDurationSeconds = Number(round.duration_seconds || 0);
+    }
+    if (!state.roundDurationSeconds && state.perRoundSeconds) {
+      state.roundDurationSeconds = state.perRoundSeconds;
+    }
+  }
+
+  function sessionIsExpired(nowMs) {
+    if (state.statusKey === 'expired') return true;
+    if (state.scheduledEndUtcMs === null) return false;
+    if (nowMs <= state.scheduledEndUtcMs) return false;
+    return state.statusKey === 'running' || state.statusKey === 'paused' || state.statusKey === 'draft';
+  }
+
+  function updateTimers() {
+    const nowMs = Date.now() + state.serverOffsetMs;
+    const countdownEl = document.getElementById('session-countdown');
+    const bannerEl = document.getElementById('session-expired-banner');
+    const expired = sessionIsExpired(nowMs);
+    let remainingSeconds = null;
+    if (state.scheduledEndUtcMs !== null) {
+      remainingSeconds = Math.max(0, Math.floor((state.scheduledEndUtcMs - nowMs) / 1000));
+    }
+    if (countdownEl) {
+      if (remainingSeconds === null) {
+        countdownEl.textContent = t('sim.beer.timing.no_deadline', 'No deadline');
+        countdownEl.className = 'badge bg-secondary';
+      } else if (remainingSeconds > 0 && !expired) {
+        countdownEl.textContent = fill(
+          t('sim.beer.timing.time_left', 'Time left: {time}'),
+          {time: formatHms(remainingSeconds)}
+        );
+        countdownEl.className = 'badge bg-dark';
+      } else {
+        countdownEl.textContent = t('sim.beer.timing.session_expired', 'Session expired');
+        countdownEl.className = 'badge bg-danger';
+      }
+    }
+    if (bannerEl) {
+      bannerEl.classList.toggle('d-none', !expired || state.statusKey === 'completed');
+    }
+    const timerWrap = document.getElementById('round-timer');
+    const timerText = document.getElementById('round-timer-text');
+    const timerBar = document.getElementById('round-timer-progress');
+    if (timerWrap && timerText) {
+      if (state.perRoundSeconds > 0 && state.roundDeadlineUtcMs !== null) {
+        timerWrap.classList.remove('d-none');
+        const roundRemaining = Math.max(0, Math.floor((state.roundDeadlineUtcMs - nowMs) / 1000));
+        timerText.textContent = fill(
+          t('sim.beer.timing.round_remaining', 'Round {round} — {time} remaining'),
+          {round: state.currentRound, time: formatHms(roundRemaining)}
+        );
+        if (timerBar) {
+          const duration = state.roundDurationSeconds || state.perRoundSeconds || 1;
+          let pct = (roundRemaining / duration) * 100;
+          if (!Number.isFinite(pct)) pct = 0;
+          pct = Math.max(0, Math.min(100, pct));
+          timerBar.style.width = pct.toFixed(1) + '%';
+          timerBar.className = 'progress-bar ' + (pct > 50 ? 'bg-info' : (pct > 20 ? 'bg-warning' : 'bg-danger'));
+        }
+      } else {
+        timerWrap.classList.add('d-none');
+      }
+    }
   }
 
   function roundsPlayed(status, currentRound, chartData) {
@@ -909,8 +1059,23 @@
     const currentRound = Number(sessionJson.current_round || 0);
     const totalRounds = Number(sessionJson.total_rounds || state.totalRounds || 0);
     state.status = status;
+    state.statusKey = String(status).toLowerCase();
     state.currentRound = currentRound;
     state.totalRounds = totalRounds;
+    applySessionTiming(sessionJson);
+    updateTimers();
+    if (sessionJson.scheduled_end_utc !== undefined) {
+      state.scheduledEndUtcMs = parseUtcMs(sessionJson.scheduled_end_utc || '');
+    }
+    const sessionTimezone = sessionJson.time_zone_label || sessionJson.time_zone_iana || root.dataset.timezone || '';
+    const timezoneLabelEl = document.getElementById('session-timezone-label');
+    if (timezoneLabelEl && sessionTimezone) {
+      timezoneLabelEl.textContent = sessionTimezone;
+    }
+    const startTimeEl = document.getElementById('session-start-time');
+    if (startTimeEl && sessionJson.start_time_local) {
+      startTimeEl.textContent = sessionJson.start_time_local;
+    }
 
     const badge = document.getElementById('session-status-badge');
     if (badge) {
@@ -938,11 +1103,17 @@
     const readiness = activeBoard.readiness || null;
     const allReady = !readiness || readiness.ready !== false;
     const gateBlocked = requireAll && !allReady;
+    const computeAllowed = statusKey === 'running' || statusKey === 'expired';
     if (computeBtn) {
-      computeBtn.disabled = statusKey !== 'running' || currentRound < 1 || gateBlocked;
+      computeBtn.disabled = !computeAllowed || currentRound < 1 || gateBlocked;
       computeBtn.title = gateBlocked
         ? t('sim.beer.dashboard.compute_disabled_hint', 'Compute is disabled until every team has submitted all role decisions.')
         : '';
+    }
+    const extendBtn = document.getElementById('btn-extend-session');
+    if (extendBtn) {
+      extendBtn.classList.toggle('d-none', statusKey === 'completed');
+      extendBtn.disabled = statusKey === 'completed';
     }
     if (computeReadinessEl) {
       if (!requireAll) {
@@ -978,7 +1149,7 @@
     }
     if (computeLabel) {
       const base = t('sim.beer.actions.compute_round', 'Compute round');
-      computeLabel.textContent = statusKey === 'running' && currentRound > 0
+      computeLabel.textContent = (statusKey === 'running' || statusKey === 'expired') && currentRound > 0
         ? base + ' ' + currentRound
         : base;
     }
@@ -1091,7 +1262,8 @@
     const requireAll = activeBoard.require_all_teams === true || state.requireAllTeams === true;
     const readiness = activeBoard.readiness || null;
     const allReady = !readiness || readiness.ready !== false;
-    return statusKey !== 'running' || Number(state.currentRound || 0) < 1 || (requireAll && !allReady);
+    const allowed = statusKey === 'running' || statusKey === 'expired';
+    return !allowed || Number(state.currentRound || 0) < 1 || (requireAll && !allReady);
   }
 
   async function computeRound() {
@@ -1142,8 +1314,9 @@
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(body || {})
       });
-      await readJson(response);
+      const data = await readJson(response);
       await refreshDashboard(true);
+      return data;
     } catch (err) {
       showAlert(err.message || t('sim.beer.dashboard.error_generic', 'Operation failed'), true);
     }
@@ -1220,6 +1393,22 @@
   if (resumeBtn) resumeBtn.addEventListener('click', function () {
     runSessionControl('/resume', {});
   });
+  const extendBtn = document.getElementById('btn-extend-session');
+  if (extendBtn) extendBtn.addEventListener('click', async function () {
+    hideAlert();
+    extendBtn.disabled = true;
+    try {
+      const result = await runSessionControl('/extend', {minutes: 15});
+      if (result && result.ok !== false) {
+        showAlert(t('sim.beer.timing.extend_success', 'Session extended'), false);
+        if (result.session) {
+          updateControlsAndKpis(result.session, state.leaderboard, state.chartData, state.board);
+        }
+      }
+    } finally {
+      extendBtn.disabled = false;
+    }
+  });
   const endBtn = document.getElementById('btn-end-session');
   if (endBtn) endBtn.addEventListener('click', function () {
     if (window.confirm(t('sim.beer.dashboard.end_session_confirm', 'End this session now?'))) {
@@ -1262,6 +1451,10 @@
   // Initial chart and physical-board render from server-provided data.
   buildCharts(state.chartData);
   renderFacilitatorBoard(state.board);
+  updateTimers();
+
+  // 1-second countdown timers.
+  window.setInterval(updateTimers, 1000);
 
   // Auto-refresh every 5 seconds.
   window.setInterval(function () {

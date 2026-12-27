@@ -13,7 +13,9 @@
 
 {% block content %}
 {% set status_key = (status or 'Draft')|lower %}
-{% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else ('bg-warning text-dark' if status_key == 'paused' else 'bg-primary')) %}
+{% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else ('bg-warning text-dark' if status_key == 'paused' else ('bg-danger' if status_key == 'expired' else 'bg-primary'))) %}
+{% set play_round = session_data.get('round') or {} %}
+{% set play_session_date = format_datekey(session_data.get('session_date_key'), lang) if session_data.get('session_date_key') else '' %}
 {% set board = board_data or {} %}
 {% set roles = board.get('roles') or ['Retailer', 'Wholesaler', 'Distributor', 'Factory'] %}
 {% set teams = board.get('teams') or [] %}
@@ -23,7 +25,7 @@
 {% set own_role = board.get('viewer_role') or role %}
 {% set is_shock_round = board.get('is_shock_round') %}
 {% set customer_demand = board.get('customer_demand', 0) %}
-{% set can_submit_window = status_key == 'running' and current_round > 0 %}
+{% set can_submit_window = status_key in ('running', 'expired') and current_round > 0 %}
 {% set submitted_now = already_submitted %}
 {% set team_history = team_board.get('history') or [] %}
 {% set cumulative_cost = team_board.get('cumulative_cost', 0) %}
@@ -50,6 +52,12 @@
      data-decision-round="{{ decision_round }}"
      data-status="{{ status }}"
      data-direction="{{ direction }}"
+     data-scheduled-end-utc="{{ session_data.get('scheduled_end_utc') or '' }}"
+     data-server-now-utc="{{ session_data.get('server_now_utc') or '' }}"
+     data-per-round-seconds="{{ session_data.get('per_round_seconds') or 0 }}"
+     data-round-deadline-utc="{{ play_round.get('deadline_utc') or '' }}"
+     data-round-duration-seconds="{{ play_round.get('duration_seconds') or 0 }}"
+     data-timezone="{{ session_data.get('time_zone_iana') or tenant_timezone or 'Asia/Tehran' }}"
      data-board-url="{{ url_for('beer_game_api.get_session_board', session_id=session_id) }}">
 
   <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3">
@@ -65,7 +73,32 @@
         </span>
         <span class="badge bg-primary">{{ role_title(role) }}</span>
       </div>
+      <div class="d-flex flex-wrap align-items-center gap-2 small text-muted mt-1 play-session-timing">
+        {% if play_session_date %}
+        <span>{{ get_translation('sim.beer.timing.session_date', beer_fallbacks.get('sim.beer.timing.session_date', 'Session date')) }}:</span>
+        <span class="fw-semibold" id="play-session-date">{{ play_session_date }}</span>
+        {% endif %}
+        <span>{{ get_translation('sim.beer.timing.start_time', beer_fallbacks.get('sim.beer.timing.start_time', 'Start time')) }}:</span>
+        <span class="fw-semibold" id="play-start-time">{{ session_data.get('start_time_local') or '—' }}</span>
+        <span class="badge bg-light text-dark border" id="play-timezone-label">{{ session_data.get('time_zone_label') or timezone_label(session_data.get('time_zone_iana') or tenant_timezone or 'Asia/Tehran') }}</span>
+        <span class="badge bg-info text-dark {% if not (session_data.get('per_round_seconds') or 0) %}d-none{% endif %}" id="play-round-countdown">
+          {{ get_translation('sim.beer.timing.round_remaining', beer_fallbacks.get('sim.beer.timing.round_remaining', 'Round {round} — {time} remaining')).replace('{round}', current_round|string).replace('{time}', '00:00') }}
+        </span>
+      </div>
+      <div id="play-round-timer-wrap" class="mt-1 {% if not (session_data.get('per_round_seconds') or 0) %}d-none{% endif %}" style="max-width: 420px;">
+        <div class="progress" role="progressbar" aria-label="Round timer" style="height: 0.4rem;">
+          <div class="progress-bar bg-info" id="play-round-timer-progress" style="width: 100%;"></div>
+        </div>
+      </div>
     </div>
+    <div class="text-end small text-muted ms-auto">
+      <span id="play-session-countdown">Session ends in --:--:--</span>
+    </div>
+  </div>
+
+  <div id="play-expired-banner" class="alert alert-danger {% if status_key != 'expired' %}d-none{% endif %}" role="alert">
+    <strong>{{ get_translation('sim.beer.timing.session_expired', beer_fallbacks.get('sim.beer.timing.session_expired', 'Session expired')) }}</strong>
+    <span>{{ get_translation('sim.beer.timing.session_expired_hint', beer_fallbacks.get('sim.beer.timing.session_expired_hint', 'The scheduled deadline has passed. You can still compute rounds or extend the session.')) }}</span>
   </div>
 
   <div id="play-alert" class="alert d-none" role="alert"></div>
@@ -294,6 +327,13 @@
   'status': status,
   'already_submitted': already_submitted,
   'submitted_qty': submitted_qty,
+  'scheduled_end_utc': session_data.get('scheduled_end_utc'),
+  'server_now_utc': session_data.get('server_now_utc'),
+  'per_round_seconds': session_data.get('per_round_seconds') or 0,
+  'round_deadline_utc': play_round.get('deadline_utc'),
+  'round_duration_seconds': play_round.get('duration_seconds') or 0,
+  'time_zone_iana': session_data.get('time_zone_iana') or tenant_timezone or 'Asia/Tehran',
+  'time_zone_label': session_data.get('time_zone_label') or (timezone_label(session_data.get('time_zone_iana') or tenant_timezone or 'Asia/Tehran')),
   'decision_url': url_for('beer_game_api.submit_decision', session_id=session_id, round_no=decision_round),
   'board_url': url_for('beer_game_api.get_session_board', session_id=session_id),
   'board': board_data
@@ -316,7 +356,126 @@
   const playAlert = document.getElementById('play-alert');
   const waitingAlert = document.getElementById('waiting-alert');
   const boardUrl = playRoot.dataset.boardUrl;
-  const state = {board: playData.board || {}};
+  const state = {
+    board: playData.board || {},
+    scheduledEndUtcMs: parseUtcMs(playRoot.dataset.scheduledEndUtc || playData.scheduled_end_utc || ''),
+    serverOffsetMs: 0,
+    perRoundSeconds: Number(playRoot.dataset.perRoundSeconds || playData.per_round_seconds || 0),
+    roundDeadlineUtcMs: parseUtcMs(playRoot.dataset.roundDeadlineUtc || playData.round_deadline_utc || ''),
+    roundDurationSeconds: Number(playRoot.dataset.roundDurationSeconds || playData.round_duration_seconds || 0),
+    currentRound: Number(playRoot.dataset.roundNo || playData.round_no || 0),
+    statusKey: String(playRoot.dataset.status || playData.status || 'Draft').toLowerCase()
+  };
+
+  function parseUtcMs(value) {
+    if (!value) return null;
+    const raw = String(value).trim();
+    if (!raw) return null;
+    let normalized = raw;
+    if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(raw) && !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)) {
+      normalized = raw.replace(' ', 'T') + 'Z';
+    }
+    const ms = Date.parse(normalized);
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  function formatHms(totalSeconds) {
+    const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const hours = Math.floor(safe / 3600);
+    const minutes = Math.floor((safe % 3600) / 60);
+    const seconds = safe % 60;
+    const pad = function (n) { return String(n).padStart(2, '0'); };
+    return pad(hours) + ':' + pad(minutes) + ':' + pad(seconds);
+  }
+
+  function applyBoardTiming(board) {
+    if (!board) return;
+    const tzEl = document.getElementById('play-timezone-label');
+    if (tzEl && board.time_zone_label) {
+      tzEl.textContent = board.time_zone_label;
+    }
+    if (board.status !== undefined && board.status !== null) {
+      state.statusKey = String(board.status || '').toLowerCase();
+    }
+    const current = Number(board.current_round || board.round_no || 0);
+    if (current > 0) state.currentRound = current;
+    if (Object.prototype.hasOwnProperty.call(board, 'scheduled_end_utc')) {
+      state.scheduledEndUtcMs = parseUtcMs(board.scheduled_end_utc || '');
+    }
+    if (board.server_now_utc) {
+      const serverNowMs = parseUtcMs(board.server_now_utc);
+      if (serverNowMs !== null) {
+        state.serverOffsetMs = serverNowMs - Date.now();
+      }
+    }
+    if (board.per_round_seconds !== undefined && board.per_round_seconds !== null) {
+      state.perRoundSeconds = Number(board.per_round_seconds || 0);
+    }
+    if (Object.prototype.hasOwnProperty.call(board, 'round_deadline_utc')) {
+      state.roundDeadlineUtcMs = parseUtcMs(board.round_deadline_utc || '');
+    }
+    if (board.round_duration_seconds !== undefined && board.round_duration_seconds !== null) {
+      state.roundDurationSeconds = Number(board.round_duration_seconds || 0);
+    }
+    if (!state.roundDurationSeconds && state.perRoundSeconds) {
+      state.roundDurationSeconds = state.perRoundSeconds;
+    }
+  }
+
+  function updatePlayTimers() {
+    const nowMs = Date.now() + state.serverOffsetMs;
+    const countdownEl = document.getElementById('play-session-countdown');
+    const expiredBanner = document.getElementById('play-expired-banner');
+    const roundCountdown = document.getElementById('play-round-countdown');
+    const roundWrap = document.getElementById('play-round-timer-wrap');
+    const roundBar = document.getElementById('play-round-timer-progress');
+    let remainingSeconds = null;
+    if (state.scheduledEndUtcMs !== null) {
+      remainingSeconds = Math.max(0, Math.floor((state.scheduledEndUtcMs - nowMs) / 1000));
+    }
+    const expired = state.statusKey === 'expired' || (
+      state.scheduledEndUtcMs !== null &&
+      nowMs > state.scheduledEndUtcMs &&
+      (state.statusKey === 'running' || state.statusKey === 'paused' || state.statusKey === 'draft')
+    );
+    if (countdownEl) {
+      if (remainingSeconds === null) {
+        countdownEl.textContent = t('sim.beer.timing.no_deadline', 'No deadline');
+      } else if (remainingSeconds > 0 && !expired) {
+        countdownEl.textContent = fill(
+          t('sim.beer.timing.session_ends_in', 'Session ends in {time}'),
+          {time: formatHms(remainingSeconds)}
+        );
+      } else {
+        countdownEl.textContent = t('sim.beer.timing.session_expired', 'Session expired');
+      }
+    }
+    if (expiredBanner) {
+      expiredBanner.classList.toggle('d-none', !expired || state.statusKey === 'completed');
+    }
+    if (roundCountdown && roundWrap) {
+      if (state.perRoundSeconds > 0 && state.roundDeadlineUtcMs !== null) {
+        roundWrap.classList.remove('d-none');
+        roundCountdown.classList.remove('d-none');
+        const roundRemaining = Math.max(0, Math.floor((state.roundDeadlineUtcMs - nowMs) / 1000));
+        roundCountdown.textContent = fill(
+          t('sim.beer.timing.round_remaining', 'Round {round} — {time} remaining'),
+          {round: state.currentRound, time: formatHms(roundRemaining)}
+        );
+        if (roundBar) {
+          const duration = state.roundDurationSeconds || state.perRoundSeconds || 1;
+          let pct = (roundRemaining / duration) * 100;
+          if (!Number.isFinite(pct)) pct = 0;
+          pct = Math.max(0, Math.min(100, pct));
+          roundBar.style.width = pct.toFixed(1) + '%';
+          roundBar.className = 'progress-bar ' + (pct > 50 ? 'bg-info' : (pct > 20 ? 'bg-warning' : 'bg-danger'));
+        }
+      } else {
+        roundWrap.classList.add('d-none');
+        roundCountdown.classList.add('d-none');
+      }
+    }
+  }
 
   function t(key, fallback) {
     return trans[key] || fallback || key;
@@ -371,7 +530,7 @@
   function canSubmitForBoard(board) {
     const statusKey = String((board && board.status) || playData.status || '').toLowerCase();
     const current = Number((board && board.current_round) || playData.round_no || 0);
-    return statusKey === 'running' && current > 0;
+    return (statusKey === 'running' || statusKey === 'expired') && current > 0;
   }
 
   function ownRole() {
@@ -584,9 +743,11 @@
     const badge = document.getElementById('play-status-badge');
     if (badge) {
       const key = String(board.status || 'Draft').toLowerCase();
-      badge.className = 'badge ' + (key === 'running' ? 'bg-success' : (key === 'paused' ? 'bg-warning text-dark' : (key === 'completed' ? 'bg-primary' : 'bg-secondary')));
+      badge.className = 'badge ' + (key === 'running' ? 'bg-success' : (key === 'paused' ? 'bg-warning text-dark' : (key === 'completed' ? 'bg-primary' : (key === 'expired' ? 'bg-danger' : 'bg-secondary'))));
       badge.textContent = t('sim.beer.status.' + key, board.status || 'Draft');
     }
+    applyBoardTiming(board);
+    updatePlayTimers();
     const own = roleMap[ownRole()] || {};
     if (waitingAlert) {
       waitingAlert.classList.toggle('d-none', own.submitted !== true);
@@ -719,7 +880,10 @@
 
   renderBoard(state.board);
   renderHistory((state.board.teams || [])[0] || {});
+  applyBoardTiming(state.board);
+  updatePlayTimers();
 
+  window.setInterval(updatePlayTimers, 1000);
   window.setInterval(function () {
     refreshBoard(false);
   }, 5000);

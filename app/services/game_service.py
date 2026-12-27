@@ -15,10 +15,24 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from datetime import date, datetime, time, timedelta, timezone
 from statistics import pvariance
 
 from sqlalchemy import text
 
+from app.core.date_helpers import (
+    compute_scheduled_end_utc,
+    datekey_to_datetime_start,
+    local_date_key,
+    local_datetime_to_utc_naive,
+    now_utc,
+    today_datekey,
+)
+from app.core.tz import (
+    get_tenant_timezone,
+    normalize_timezone,
+    timezone_label,
+)
 from app.modules.beer_game import engine
 
 logger = logging.getLogger(__name__)
@@ -75,6 +89,329 @@ def _parse_json(value, default=None):
 
 def _dumps(value):
     return json.dumps(value, ensure_ascii=False)
+
+
+def _coerce_utc_datetime(value):
+    """Normalize DB datetime/ISO strings to naive UTC datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            if raw.endswith('Z'):
+                raw = raw[:-1] + '+00:00'
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            for fmt in (
+                '%Y-%m-%d %H:%M:%S.%f',
+                '%Y-%m-%d %H:%M:%S',
+                '%Y-%m-%dT%H:%M:%S.%f',
+                '%Y-%m-%dT%H:%M:%S',
+                '%Y%m%d',
+            ):
+                try:
+                    dt = datetime.strptime(raw, fmt)
+                    break
+                except ValueError:
+                    continue
+            else:
+                return None
+    else:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _datetime_to_iso_utc(value):
+    dt = _coerce_utc_datetime(value)
+    if dt is None:
+        return None
+    return dt.isoformat() + 'Z'
+
+
+def _to_int(value, default=None):
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+
+def _parse_time_value(value, default=(9, 0)):
+    """Return ``(hour, minute, normalized_hhmm)`` for a local start time."""
+    if value is None or str(value).strip() == '':
+        hour, minute = default
+        return hour, minute, f'{hour:02d}:{minute:02d}'
+    if isinstance(value, time):
+        return value.hour, value.minute, f'{value.hour:02d}:{value.minute:02d}'
+    if isinstance(value, datetime):
+        return value.hour, value.minute, f'{value.hour:02d}:{value.minute:02d}'
+    raw = str(value).strip()
+    parts = raw.split(':')
+    if len(parts) < 2 or len(parts) > 3:
+        raise ValueError('invalid_start_time')
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+        second = int(parts[2]) if len(parts) == 3 else 0
+    except (TypeError, ValueError):
+        raise ValueError('invalid_start_time')
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 59:
+        raise ValueError('invalid_start_time')
+    return hour, minute, f'{hour:02d}:{minute:02d}'
+
+
+def _normalize_date_key(value, tenant_timezone_name):
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return today_datekey(tz_name=tenant_timezone_name)
+    if isinstance(value, datetime):
+        return value.year * 10000 + value.month * 100 + value.day
+    if isinstance(value, date):
+        return value.year * 10000 + value.month * 100 + value.day
+    raw = str(value).strip()
+    if 'T' in raw or ' ' in raw:
+        raw = raw.split('T')[0].split(' ')[0]
+    raw = raw.replace('-', '').replace('/', '')
+    if len(raw) != 8 or not raw.isdigit():
+        raise ValueError('invalid_session_date')
+    date_key = int(raw)
+    parsed = datekey_to_datetime_start(date_key)
+    if parsed is None:
+        raise ValueError('invalid_session_date')
+    return date_key
+
+
+def _validate_dimdate(db_session, date_key):
+    """Validate that *date_key* exists in DimDate when the table exists."""
+    try:
+        _table_columns(db_session, 'DimDate')
+    except Exception:
+        # Minimal/legacy test schemas may not include DimDate.
+        return
+    row = db_session.execute(
+        text("SELECT DateKey FROM DimDate WHERE DateKey = :dk"),
+        {'dk': int(date_key)},
+    ).first()
+    if row is None:
+        raise ValueError('invalid_session_date')
+
+
+def _tenant_timezone_name(tenant_id):
+    try:
+        return normalize_timezone(get_tenant_timezone(tenant_id))
+    except Exception:
+        return 'Asia/Tehran'
+
+
+def _session_timing_config(session_data):
+    override = _session_config_override(session_data) or {}
+    raw_start = override.get(
+        'startTimeLocal', override.get('start_time_local')
+    )
+    try:
+        _, _, start_hhmm = _parse_time_value(raw_start, default=(9, 0))
+    except ValueError:
+        start_hhmm = '09:00'
+    duration = _to_int(
+        override.get('durationMinutes', override.get('duration_minutes')),
+        600,
+    )
+    if duration is None:
+        duration = 600
+    per_round = _to_int(
+        override.get('perRoundSeconds', override.get('per_round_seconds')),
+        0,
+    )
+    if per_round is None or per_round < 0:
+        per_round = 0
+    if duration < 0:
+        duration = 0
+    return start_hhmm, duration, per_round
+
+
+def _session_per_round_seconds(session_data, config=None):
+    if isinstance(config, dict):
+        raw = config.get(
+            'perRoundSeconds', config.get('per_round_seconds')
+        )
+        value = _to_int(raw, None)
+        if value is not None:
+            return max(0, value)
+    return _session_timing_config(session_data)[2]
+
+
+def _session_timing_fields(session_data, tenant_id=None):
+    data = session_data or {}
+    start_hhmm, duration_minutes, per_round_seconds = _session_timing_config(
+        data
+    )
+    date_key = _to_int(
+        _field(data, 'SessionDateKey', 'session_date_key'), None
+    )
+    raw_tz = _field(data, 'TimeZoneIANA', 'time_zone_iana')
+    if raw_tz:
+        tz_name = normalize_timezone(raw_tz)
+    elif tenant_id is not None:
+        tz_name = _tenant_timezone_name(tenant_id)
+    else:
+        tz_name = 'Asia/Tehran'
+    scheduled_end = _coerce_utc_datetime(
+        _field(data, 'ScheduledEndUtc', 'scheduled_end_utc')
+    )
+    return {
+        'session_date_key': date_key,
+        'start_time_local': start_hhmm,
+        'duration_minutes': duration_minutes,
+        'per_round_seconds': per_round_seconds,
+        'scheduled_end_utc': _datetime_to_iso_utc(scheduled_end),
+        'time_zone_iana': tz_name,
+        'time_zone_label': timezone_label(tz_name),
+        'server_now_utc': _datetime_to_iso_utc(now_utc()),
+    }
+
+
+def _log_session_event(
+    db_session, session_id, tenant_id, event_type, payload=None, round_no=None
+):
+    """Best-effort insert into t_SessionEvents (skipped on legacy schemas)."""
+    try:
+        columns = _column_map(db_session, 't_SessionEvents')
+    except Exception:
+        return
+    if not columns:
+        return
+    try:
+        _insert_row(
+            db_session,
+            't_SessionEvents',
+            [
+                (('EventID', 'EventId', 'ID', 'Id'), str(uuid.uuid4())),
+                (('TenantID', 'TenantId'), tenant_id),
+                (('SessionID', 'SessionId'), str(session_id)),
+                (('RoundNumber', 'RoundNo'), round_no),
+                (('EventType', 'Type'), event_type),
+                (('PayloadJson', 'PayloadJSON'), _dumps(payload or {})),
+                (('CreatedAt',), now_utc()),
+            ],
+        )
+    except Exception as exc:
+        logger.debug("Session event log skipped: %s", exc)
+
+
+def _maybe_expire_session(
+    db_session, session_data, actual_tenant, commit=True
+):
+    """Lazily mark a Running session Expired once ScheduledEndUtc passes."""
+    if not session_data:
+        return session_data
+    status_value = str(
+        _field(session_data, 'Status', 'status', default='') or ''
+    ).strip().lower()
+    if status_value != 'running':
+        return session_data
+    scheduled_end = _coerce_utc_datetime(
+        _field(session_data, 'ScheduledEndUtc', 'scheduled_end_utc')
+    )
+    if scheduled_end is None:
+        return session_data
+    now = now_utc()
+    if now <= scheduled_end:
+        return session_data
+    session_id = _field(session_data, 'SessionID', 'SessionId', 'session_id')
+    _update_row(
+        db_session,
+        't_GameSessions',
+        [(('Status',), 'Expired')],
+        "SessionID = :session_id "
+        "AND (TenantID = :tenant_id OR :tenant_id = 0)",
+        {'session_id': str(session_id), 'tenant_id': actual_tenant},
+    )
+    _log_session_event(
+        db_session,
+        session_id,
+        actual_tenant,
+        'SessionExpired',
+        {
+            'scheduled_end_utc': _datetime_to_iso_utc(scheduled_end),
+            'expired_at_utc': _datetime_to_iso_utc(now),
+        },
+        round_no=_field(
+            session_data, 'CurrentRound', 'CurrentRoundNo', default=0
+        ),
+    )
+    if commit:
+        db_session.commit()
+    for key in list(session_data.keys()):
+        if str(key).lower() == 'status':
+            session_data[key] = 'Expired'
+    return session_data
+
+
+def _apply_round_timing(
+    db_session,
+    session_id,
+    round_no,
+    tenant_id,
+    per_round_seconds,
+    opened_at=None,
+    computed_at=None,
+    set_opened=False,
+):
+    """Write per-round timing columns on t_Rounds when available."""
+    try:
+        per_round = int(per_round_seconds or 0)
+    except (TypeError, ValueError):
+        per_round = 0
+    if per_round < 0:
+        per_round = 0
+    opened = _coerce_utc_datetime(opened_at) if opened_at is not None else None
+    computed = (
+        _coerce_utc_datetime(computed_at)
+        if computed_at is not None else None
+    )
+    deadline = (
+        opened + timedelta(seconds=per_round)
+        if opened is not None and per_round > 0
+        else None
+    )
+    specs = [
+        (('DurationSeconds', 'duration_seconds'), per_round),
+    ]
+    if opened is not None and set_opened:
+        specs.extend([
+            (('OpenedAt', 'opened_at'), opened),
+            (('DeadlineUtc', 'deadline_utc'), deadline),
+        ])
+    if computed is not None:
+        specs.append((('ComputedAt', 'computed_at'), computed))
+    try:
+        round_col = _round_number_column(db_session)
+        if not round_col:
+            return 0
+        return _update_row(
+            db_session,
+            't_Rounds',
+            specs,
+            "SessionID = :session_id AND (TenantID = :tenant_id "
+            f"OR :tenant_id = 0) AND [{round_col}] = :round_no",
+            {
+                'session_id': str(session_id),
+                'tenant_id': tenant_id,
+                'round_no': int(round_no),
+            },
+        )
+    except Exception as exc:
+        logger.debug("Round timing update skipped: %s", exc)
+        return 0
 
 
 def _normalize_scope(tenant_id):
@@ -416,6 +753,9 @@ def _session_dict(row):
     except (TypeError, ValueError):
         current_round = 0
     session_id = _field(data, 'SessionID', 'session_id')
+    timing = _session_timing_fields(
+        data, _field(data, 'TenantID', 'tenant_id')
+    )
     return {
         'session_id': str(session_id) if session_id is not None else None,
         'tenant_id': _field(data, 'TenantID', 'tenant_id'),
@@ -427,6 +767,7 @@ def _session_dict(row):
         'status': _field(data, 'Status', 'status'),
         'current_round': current_round,
         'started_at': _field(data, 'StartedAt', 'started_at'),
+        **timing,
     }
 
 
@@ -472,6 +813,21 @@ def _round_dict(row):
             data, 'RoundNo', 'RoundNumber', 'round_no', 'round_number'
         ),
         'status': _field(data, 'Status', 'status'),
+        'opened_at': _datetime_to_iso_utc(
+            _field(data, 'OpenedAt', 'opened_at')
+        ),
+        'closed_at': _datetime_to_iso_utc(
+            _field(data, 'ClosedAt', 'closed_at')
+        ),
+        'computed_at': _datetime_to_iso_utc(
+            _field(data, 'ComputedAt', 'computed_at')
+        ),
+        'deadline_utc': _datetime_to_iso_utc(
+            _field(data, 'DeadlineUtc', 'deadline_utc')
+        ),
+        'duration_seconds': _to_int(
+            _field(data, 'DurationSeconds', 'duration_seconds'), 0
+        ) or 0,
     }
 
 
@@ -490,6 +846,7 @@ def _decision_dict(row):
     decision_id = _field(data, 'DecisionID', 'DecisionId', 'decision_id')
     session_id = _field(data, 'SessionID', 'session_id')
     team_id = _field(data, 'TeamID', 'team_id')
+    late = bool(payload.get('late') or payload.get('is_late'))
     return {
         'decision_id': str(decision_id) if decision_id is not None else None,
         'tenant_id': _field(data, 'TenantID', 'tenant_id'),
@@ -504,6 +861,11 @@ def _decision_dict(row):
         'payload_json': raw_payload,
         'role': role,
         'order_qty': order_qty,
+        'late': late,
+        'is_late': late,
+        'submitted_at': _datetime_to_iso_utc(
+            _field(data, 'SubmittedAt', 'submitted_at')
+        ),
     }
 
 
@@ -995,12 +1357,20 @@ def create_session(
     scenario_code,
     name_en,
     name_fa,
+    session_date_key=None,
+    start_time_local=None,
+    duration_minutes=600,
+    per_round_seconds=0,
 ):
     """Create a Draft game session for the given tenant.
 
     Loads a visible GameDefinition (tenant or global NULL) and Scenario
     (tenant or global 0), then inserts t_GameSessions with a UUID SessionID,
     status 'Draft' and CurrentRound 0.
+
+    Optional timing fields: SessionDateKey (YYYYMMDD or date string),
+    StartTimeLocal (HH:MM), DurationMinutes (0 = no deadline) and
+    PerRoundSeconds (stored in ConfigJson).
     """
     tenant_id = _normalize_tenant(tenant_id)
     if not game_def_code or not scenario_code:
@@ -1009,6 +1379,30 @@ def create_session(
     from app.core import database
     db_session = database.get_db()
     try:
+        tenant_tz = _tenant_timezone_name(tenant_id)
+        session_date_key = _normalize_date_key(session_date_key, tenant_tz)
+        _validate_dimdate(db_session, session_date_key)
+        _, _, start_hhmm = _parse_time_value(
+            start_time_local, default=(9, 0)
+        )
+        duration_val = _to_int(duration_minutes, 600)
+        if duration_val is None:
+            duration_val = 600
+        if duration_val < 0:
+            raise ValueError('invalid_duration_minutes')
+        per_round_val = _to_int(per_round_seconds, 0)
+        if per_round_val is None:
+            per_round_val = 0
+        if per_round_val < 0:
+            raise ValueError('invalid_per_round_seconds')
+        scheduled_end = compute_scheduled_end_utc(
+            session_date_key, start_hhmm, duration_val, tenant_tz
+        ) if duration_val > 0 else None
+        timing_config = {
+            'startTimeLocal': start_hhmm,
+            'durationMinutes': duration_val,
+            'perRoundSeconds': per_round_val,
+        }
         game_def_rows = db_session.execute(
             text(
                 "SELECT * FROM t_GameDefinitions "
@@ -1063,6 +1457,10 @@ def create_session(
                 (('NameFA', 'NameFa'), name_fa or ''),
                 (('Status',), 'Draft'),
                 (('CurrentRound', 'CurrentRoundNo'), 0),
+                (('SessionDateKey',), session_date_key),
+                (('ScheduledEndUtc',), scheduled_end),
+                (('TimeZoneIANA',), tenant_tz),
+                (('ConfigJson', 'ConfigJSON'), _dumps(timing_config)),
             ],
         )
         db_session.commit()
@@ -1210,6 +1608,7 @@ def start_session(session_id, tenant_id=None):
 
         config = _load_scenario_config(db_session, session_data, actual_tenant)
         initial_state = engine.init_state(config)
+        per_round_seconds = _session_per_round_seconds(session_data, config)
 
         _update_row(
             db_session,
@@ -1225,6 +1624,15 @@ def start_session(session_id, tenant_id=None):
         )
         round_one = _ensure_round(
             db_session, session_id, actual_tenant, 1, status='Open'
+        )
+        _apply_round_timing(
+            db_session,
+            session_id,
+            1,
+            actual_tenant,
+            per_round_seconds,
+            opened_at=now_utc(),
+            set_opened=True,
         )
         state_columns = _column_map(db_session, 't_RoundStates')
         legacy_round_link = (
@@ -1336,6 +1744,7 @@ def submit_decision(
         session_data, actual_tenant = _load_session_row(
             db_session, session_id, tenant_id
         )
+        _maybe_expire_session(db_session, session_data, actual_tenant)
         status_value = str(
             _field(session_data, 'Status', 'status', default='') or ''
         ).strip().lower()
@@ -1407,8 +1816,22 @@ def submit_decision(
             raise LookupError('round_not_found')
         round_data = _row_to_dict(round_row) or {}
         round_id = _field(round_data, 'RoundID', 'RoundId')
+        submitted_at = now_utc()
+        deadline = _coerce_utc_datetime(
+            _field(round_data, 'DeadlineUtc', 'deadline_utc')
+        )
+        if deadline is None:
+            deadline = _coerce_utc_datetime(
+                _field(session_data, 'ScheduledEndUtc', 'scheduled_end_utc')
+            )
+        late = deadline is not None and submitted_at > deadline
 
         payload = {'order_qty': order_qty, 'role': canonical_role}
+        if late:
+            payload['late'] = True
+        tz_name = _field(session_data, 'TimeZoneIANA', 'time_zone_iana') \
+            or _tenant_timezone_name(actual_tenant)
+        submitted_date_key = local_date_key(submitted_at, tz_name)
         decision_id = str(uuid.uuid4())
         inserted = _insert_row(
             db_session,
@@ -1432,6 +1855,11 @@ def submit_decision(
                 (('PayloadJson', 'PayloadJSON'), _dumps(payload)),
                 (('Role',), canonical_role),
                 (('OrderQty', 'Quantity'), order_qty),
+                (('SubmittedAt', 'submitted_at'), submitted_at),
+                (
+                    ('SubmittedDateKey', 'submitted_date_key'),
+                    submitted_date_key,
+                ),
             ],
         )
         db_session.commit()
@@ -1459,7 +1887,14 @@ def submit_decision(
                     'idempotency_key': idempotency_key,
                 },
             ).first()
-        return _decision_dict(row)
+        decision = _decision_dict(row)
+        if decision.get('round_no') is None:
+            decision['round_no'] = round_no
+        if decision.get('session_id') is None:
+            decision['session_id'] = str(session_id)
+        if decision.get('team_id') is None:
+            decision['team_id'] = str(team_id)
+        return decision
     except Exception:
         _rollback_quietly(db_session)
         raise
@@ -1541,6 +1976,7 @@ def compute_round(session_id, round_no, tenant_id=None, force=False):
         if round_no < 1:
             raise ValueError('invalid_round_no')
 
+        _maybe_expire_session(db_session, session_data, actual_tenant)
         status_value = str(
             _field(session_data, 'Status', 'status', default='') or ''
         ).strip().lower()
@@ -1548,9 +1984,11 @@ def compute_round(session_id, round_no, tenant_id=None, force=False):
             raise ValueError('session_paused')
         if status_value == 'completed':
             raise ValueError('session_completed')
+        was_expired = status_value == 'expired'
 
         config = _load_scenario_config(db_session, session_data, actual_tenant)
         total_rounds = _total_rounds(config)
+        per_round_seconds = _session_per_round_seconds(session_data, config)
         teams = _teams_for_session(db_session, session_id, actual_tenant)
 
         if not force:
@@ -1571,6 +2009,18 @@ def compute_round(session_id, round_no, tenant_id=None, force=False):
         else:
             round_data = _row_to_dict(round_row) or {}
         round_id = _field(round_data, 'RoundID', 'RoundId', 'round_id')
+
+        computed_at = now_utc()
+        _apply_round_timing(
+            db_session,
+            session_id,
+            round_no,
+            actual_tenant,
+            per_round_seconds,
+            opened_at=computed_at,
+            computed_at=computed_at,
+            set_opened=True,
+        )
 
         # Idempotent recompute: clear snapshots/costs for this round first.
         for table in ('t_RoundCosts', 't_RoundStates'):
@@ -1788,12 +2238,13 @@ def compute_round(session_id, round_no, tenant_id=None, force=False):
 
         if round_no < total_rounds:
             next_round = round_no + 1
+            next_status = 'Expired' if was_expired else 'Running'
             _update_row(
                 db_session,
                 't_GameSessions',
                 [
                     (('CurrentRound', 'CurrentRoundNo'), next_round),
-                    (('Status',), 'Running'),
+                    (('Status',), next_status),
                 ],
                 "SessionID = :session_id "
                 "AND (TenantID = :tenant_id OR :tenant_id = 0)",
@@ -1801,6 +2252,15 @@ def compute_round(session_id, round_no, tenant_id=None, force=False):
             )
             _ensure_round(
                 db_session, session_id, actual_tenant, next_round, status='Open'
+            )
+            _apply_round_timing(
+                db_session,
+                session_id,
+                next_round,
+                actual_tenant,
+                per_round_seconds,
+                opened_at=now_utc(),
+                set_opened=True,
             )
         else:
             _update_row(
@@ -1835,7 +2295,16 @@ def get_session(session_id, tenant_id=None):
         session_data, actual_tenant = _load_session_row(
             db_session, session_id, tenant_id
         )
+        _maybe_expire_session(db_session, session_data, actual_tenant)
         summary = _session_dict(session_data)
+        summary['time_zone_iana'] = (
+            _field(session_data, 'TimeZoneIANA', 'time_zone_iana')
+            or _tenant_timezone_name(actual_tenant)
+        )
+        summary['is_expired'] = (
+            str(summary.get('status') or '').strip().lower() == 'expired'
+        )
+        summary['server_now_utc'] = _datetime_to_iso_utc(now_utc())
         round_row = _fetch_round_row(
             db_session, session_id, summary['current_round'], actual_tenant
         )
@@ -2013,6 +2482,74 @@ def end_session(session_id, tenant_id=None):
             "SessionID = :session_id "
             "AND (TenantID = :tenant_id OR :tenant_id = 0)",
             {'session_id': str(session_id), 'tenant_id': actual_tenant},
+        )
+        db_session.commit()
+        return get_session(session_id, tenant_id=tenant_id)
+    except Exception:
+        _rollback_quietly(db_session)
+        raise
+
+
+def extend_session(session_id, minutes=15, tenant_id=None):
+    """Extend ScheduledEndUtc by *minutes* and revive an Expired session."""
+    from app.core import database
+    db_session = database.get_db()
+    try:
+        session_data, actual_tenant = _load_session_row(
+            db_session, session_id, tenant_id
+        )
+        if isinstance(minutes, bool):
+            raise ValueError('invalid_extend_minutes')
+        try:
+            minutes = int(minutes)
+        except (TypeError, ValueError):
+            raise ValueError('invalid_extend_minutes')
+        if minutes <= 0:
+            raise ValueError('invalid_extend_minutes')
+        status_value = str(
+            _field(session_data, 'Status', 'status', default='') or ''
+        ).strip()
+        if status_value.lower() == 'completed':
+            raise ValueError('session_completed')
+        now = now_utc()
+        current_end = _coerce_utc_datetime(
+            _field(session_data, 'ScheduledEndUtc', 'scheduled_end_utc')
+        )
+        new_end = (current_end or now) + timedelta(minutes=minutes)
+        if status_value.lower() == 'expired' and new_end <= now:
+            new_end = now + timedelta(minutes=minutes)
+        update_specs = [
+            (('ScheduledEndUtc', 'scheduled_end_utc'), new_end),
+        ]
+        new_status = status_value
+        if status_value.lower() == 'expired' and new_end > now:
+            new_status = 'Running'
+            update_specs.append((('Status',), 'Running'))
+        _update_row(
+            db_session,
+            't_GameSessions',
+            update_specs,
+            "SessionID = :session_id "
+            "AND (TenantID = :tenant_id OR :tenant_id = 0)",
+            {'session_id': str(session_id), 'tenant_id': actual_tenant},
+        )
+        _log_session_event(
+            db_session,
+            session_id,
+            actual_tenant,
+            'SessionExtended',
+            {
+                'minutes': minutes,
+                'previous_status': status_value,
+                'new_status': new_status,
+                'previous_scheduled_end_utc': _datetime_to_iso_utc(
+                    current_end
+                ),
+                'scheduled_end_utc': _datetime_to_iso_utc(new_end),
+            },
+            round_no=_field(
+                session_data, 'CurrentRound', 'CurrentRoundNo', default=0
+            ),
         )
         db_session.commit()
         return get_session(session_id, tenant_id=tenant_id)

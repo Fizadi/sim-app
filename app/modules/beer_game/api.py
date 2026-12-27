@@ -92,6 +92,15 @@ def _session_response(session_data, extra=None, status=200):
             'role_rotation',
             'shock',
             'participant',
+            'session_date_key',
+            'start_time_local',
+            'duration_minutes',
+            'per_round_seconds',
+            'scheduled_end_utc',
+            'time_zone_iana',
+            'time_zone_label',
+            'server_now_utc',
+            'is_expired',
         ):
             if key in session_data:
                 body[key] = session_data[key]
@@ -276,6 +285,36 @@ def create_session():
     name_en = payload.get('name_en') or payload.get('nameEn') or ''
     name_fa = payload.get('name_fa') or payload.get('nameFa') or ''
 
+    timing_payload = payload.get('timing')
+    if not isinstance(timing_payload, dict):
+        timing_payload = {}
+
+    def _timing_value(candidates, default=None):
+        for source in (payload, timing_payload):
+            for candidate in candidates:
+                if candidate in source and source[candidate] is not None \
+                        and source[candidate] != '':
+                    return source[candidate]
+        return default
+
+    session_date_key = _timing_value(
+        ('session_date_key', 'SessionDateKey', 'sessionDateKey', 'date')
+    )
+    start_time_local = _timing_value(
+        ('start_time_local', 'StartTimeLocal', 'startTimeLocal',
+         'start_time')
+    )
+    duration_minutes = _timing_value(
+        ('duration_minutes', 'DurationMinutes', 'durationMinutes',
+         'duration'),
+        600,
+    )
+    per_round_seconds = _timing_value(
+        ('per_round_seconds', 'PerRoundSeconds', 'perRoundSeconds',
+         'per_round'),
+        0,
+    )
+
     raw_teams = payload.get('teams')
     if raw_teams is None:
         raw_teams = payload.get('team_names', [])
@@ -308,6 +347,10 @@ def create_session():
         scenario_code=scenario_code,
         name_en=name_en,
         name_fa=name_fa,
+        session_date_key=session_date_key,
+        start_time_local=start_time_local,
+        duration_minutes=duration_minutes,
+        per_round_seconds=per_round_seconds,
     )
     session_id = session_data['session_id']
 
@@ -502,6 +545,9 @@ def submit_decision(session_id, round_no):
         'role',
         'order_qty',
         'payload',
+        'late',
+        'is_late',
+        'submitted_at',
     ):
         if key in decision:
             body[key] = decision[key]
@@ -643,6 +689,24 @@ def end_session(session_id):
     if error is not None:
         return error
     summary = game_service.end_session(session_id, tenant_id=tenant_id)
+    return _session_response(summary)
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/extend', methods=['POST'])
+@auth_required
+@handle_service_errors
+def extend_session(session_id):
+    tenant_id = _current_tenant_id()
+    _, error = _facilitator_gate(session_id, tenant_id)
+    if error is not None:
+        return error
+    payload = _json_payload() or {}
+    minutes = payload.get('minutes', 15)
+    if minutes is None or minutes == '':
+        minutes = 15
+    summary = game_service.extend_session(
+        session_id, minutes=minutes, tenant_id=tenant_id
+    )
     return _session_response(summary)
 
 
