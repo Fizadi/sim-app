@@ -484,28 +484,12 @@ def session_dashboard(session_id):
         abort(404)
     _require_facilitator(summary, tenant_id, user_id)
 
-    leaderboard = []
-    try:
-        leaderboard = game_service.get_leaderboard(
-            session_id, tenant_id=tenant_id
-        )
-    except Exception:
-        leaderboard = []
-
-    chart_data = {
-        'session_id': str(session_id),
-        'rounds': [],
-        'labels': [],
-        'datasets': [],
-        'teams': summary.get('teams') or [],
-        'order_demand': {},
-    }
-    try:
-        chart_data = game_service.get_round_chart_data(
-            session_id, tenant_id=tenant_id
-        )
-    except Exception:
-        chart_data['teams'] = summary.get('teams') or []
+    leaderboard = game_service.get_leaderboard(
+        session_id, tenant_id=tenant_id
+    )
+    chart_data = game_service.get_round_chart_data(
+        session_id, tenant_id=tenant_id
+    )
 
     teams = summary.get('teams') or []
     teams_count = len(teams)

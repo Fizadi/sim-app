@@ -234,6 +234,62 @@ def start_session(session_id):
     return _session_response(session_data)
 
 
+@beer_game_api_bp.route('/sessions/<session_id>/teams', methods=['POST'])
+@auth_required
+@handle_service_errors
+def add_team(session_id):
+    payload = _json_payload()
+    if payload is None:
+        return _error_response('invalid_payload', 400)
+
+    tenant_id = _current_tenant_id()
+    summary = game_service.get_session(session_id, tenant_id=tenant_id)
+    facilitator_id = summary.get('facilitator_id')
+    current_user_id = _current_user_id()
+    if tenant_id != 0 and (
+        facilitator_id is None
+        or current_user_id is None
+        or str(facilitator_id) != str(current_user_id)
+    ):
+        return _error_response('facilitator_only', 403)
+
+    team_name = payload.get('name') or payload.get('team_name')
+    if not team_name:
+        return _error_response('team_name_required', 400)
+    color_hex = (
+        payload.get('color_hex')
+        or payload.get('colorHex')
+        or payload.get('color')
+    )
+    team = game_service.add_team(
+        session_id, team_name, color_hex, tenant_id=tenant_id
+    )
+    members_created = []
+    raw_members = payload.get('members') or []
+    if isinstance(raw_members, list):
+        for member in raw_members:
+            if not isinstance(member, dict):
+                continue
+            member_user_id = member.get('user_id')
+            if member_user_id is None:
+                member_user_id = member.get('userId')
+            if member_user_id is None:
+                continue
+            created = game_service.add_team_member(
+                team['team_id'],
+                member_user_id,
+                member.get('role_in_team') or member.get('role'),
+                tenant_id=tenant_id,
+            )
+            members_created.append(created)
+    return jsonify({
+        'ok': True,
+        'team': team,
+        'team_id': team.get('team_id'),
+        'members': members_created,
+    }), 201
+
+
 @beer_game_api_bp.route(
     '/sessions/<session_id>/rounds/<int:round_no>/decisions',
     methods=['POST'],
@@ -302,7 +358,7 @@ def compute_round(session_id, round_no):
     summary = game_service.get_session(session_id, tenant_id=tenant_id)
     facilitator_id = summary.get('facilitator_id')
     current_user_id = _current_user_id()
-    if (
+    if tenant_id != 0 and (
         facilitator_id is None
         or current_user_id is None
         or str(facilitator_id) != str(current_user_id)
