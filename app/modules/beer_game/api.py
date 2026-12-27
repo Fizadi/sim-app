@@ -1,4 +1,348 @@
 # app/modules/beer_game/api.py
-from flask import Blueprint
+"""JSON API for the Beer Game (prefix /api/beer).
+
+Every endpoint is authentication-gated and scoped to the tenant stored in
+``session['tenant_id']`` (default 1). Super Admin scope (``0``) can read
+across tenants via the ``(TenantID = :tenant_id OR :tenant_id = 0)`` rule.
+"""
+
+from functools import wraps
+
+from flask import Blueprint, current_app, jsonify, request, session
+
+from app.modules.auth import service as auth_service
+from app.services import game_service
 
 beer_game_api_bp = Blueprint('beer_game_api', __name__)
+
+DEFAULT_TENANT_ID = auth_service.DEFAULT_TENANT_ID
+
+
+# ---------------------------------------------------------------------------
+# Request helpers / decorators
+# ---------------------------------------------------------------------------
+
+def _error_response(error, status):
+    return jsonify({'ok': False, 'error': error}), status
+
+
+def _is_authenticated():
+    if session.get('user_id') is not None:
+        return True
+    if session.get('_user_id') is not None:
+        return True
+    try:
+        from flask_login import current_user
+        return bool(getattr(current_user, 'is_authenticated', False))
+    except Exception:
+        return False
+
+
+def _current_user_id():
+    value = session.get('user_id')
+    if value is not None:
+        return value
+    try:
+        from flask_login import current_user
+        if getattr(current_user, 'is_authenticated', False):
+            return getattr(current_user, 'id', None) or current_user.get_id()
+    except Exception:
+        pass
+    return session.get('_user_id')
+
+
+def _current_tenant_id():
+    raw = session.get('tenant_id', DEFAULT_TENANT_ID)
+    if raw is None or isinstance(raw, bool):
+        return DEFAULT_TENANT_ID
+    try:
+        tenant_id = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_TENANT_ID
+    if tenant_id < 0:
+        return DEFAULT_TENANT_ID
+    return tenant_id
+
+
+def _json_payload():
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = request.form.to_dict() if request.form else {}
+    return payload if isinstance(payload, dict) else None
+
+
+def _session_response(session_data, extra=None, status=200):
+    body = {'ok': True, 'session': session_data}
+    if isinstance(session_data, dict):
+        for key in (
+            'session_id',
+            'tenant_id',
+            'facilitator_id',
+            'game_def_id',
+            'scenario_id',
+            'name_en',
+            'name_fa',
+            'status',
+            'current_round',
+            'started_at',
+            'round',
+            'teams',
+            'total_rounds',
+        ):
+            if key in session_data:
+                body[key] = session_data[key]
+    if extra:
+        body.update(extra)
+    return jsonify(body), status
+
+
+def auth_required(view):
+    """Gate an endpoint on an authenticated session (JSON 401 otherwise)."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not _is_authenticated():
+            return _error_response('authentication_required', 401)
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def handle_service_errors(view):
+    """Map service exceptions to the standard error envelope."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        try:
+            return view(*args, **kwargs)
+        except LookupError as exc:
+            message = str(exc).strip("'\"") or 'not_found'
+            return _error_response(message, 404)
+        except PermissionError as exc:
+            message = str(exc).strip("'\"") or 'forbidden'
+            return _error_response(message, 403)
+        except ValueError as exc:
+            message = str(exc).strip("'\"") or 'invalid_request'
+            return _error_response(message, 400)
+        except Exception as exc:
+            current_app.logger.exception('Beer Game API error: %s', exc)
+            return _error_response('internal_error', 500)
+    return wrapped
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+@beer_game_api_bp.route('/sessions', methods=['POST'])
+@auth_required
+@handle_service_errors
+def create_session():
+    payload = _json_payload()
+    if payload is None:
+        return _error_response('invalid_payload', 400)
+
+    tenant_id = _current_tenant_id()
+    facilitator_id = payload.get('facilitator_id')
+    if facilitator_id is None:
+        facilitator_id = _current_user_id()
+
+    game_def_code = (
+        payload.get('game_def_code')
+        or payload.get('game_def')
+        or payload.get('gameDefCode')
+    )
+    scenario_code = (
+        payload.get('scenario_code')
+        or payload.get('scenario')
+        or payload.get('scenarioCode')
+    )
+    name_en = payload.get('name_en') or payload.get('nameEn') or ''
+    name_fa = payload.get('name_fa') or payload.get('nameFa') or ''
+
+    raw_teams = payload.get('teams')
+    if raw_teams is None:
+        raw_teams = payload.get('team_names', [])
+    if not isinstance(raw_teams, list):
+        return _error_response('invalid_teams', 400)
+
+    normalized_teams = []
+    for raw_team in raw_teams:
+        if isinstance(raw_team, str):
+            raw_team = {'name': raw_team}
+        if not isinstance(raw_team, dict):
+            return _error_response('invalid_teams', 400)
+        team_name = raw_team.get('name') or raw_team.get('team_name')
+        if not team_name:
+            return _error_response('team_name_required', 400)
+        color_hex = (
+            raw_team.get('color_hex')
+            or raw_team.get('colorHex')
+            or raw_team.get('color')
+        )
+        members = raw_team.get('members') or []
+        if not isinstance(members, list):
+            return _error_response('invalid_teams', 400)
+        normalized_teams.append((team_name, color_hex, members))
+
+    session_data = game_service.create_session(
+        tenant_id=tenant_id,
+        facilitator_id=facilitator_id,
+        game_def_code=game_def_code,
+        scenario_code=scenario_code,
+        name_en=name_en,
+        name_fa=name_fa,
+    )
+    session_id = session_data['session_id']
+
+    teams_created = []
+    for team_name, color_hex, members in normalized_teams:
+        team = game_service.add_team(
+            session_id, team_name, color_hex, tenant_id=tenant_id
+        )
+        teams_created.append(team)
+        for member in members:
+            if not isinstance(member, dict):
+                return _error_response('invalid_teams', 400)
+            game_service.add_team_member(
+                team['team_id'],
+                member.get('user_id') if member.get('user_id') is not None
+                else member.get('userId'),
+                member.get('role_in_team') or member.get('role'),
+                tenant_id=tenant_id,
+            )
+
+    return _session_response(
+        session_data,
+        extra={'teams': teams_created},
+        status=201,
+    )
+
+
+@beer_game_api_bp.route('/sessions/<session_id>', methods=['GET'])
+@auth_required
+@handle_service_errors
+def get_session(session_id):
+    tenant_id = _current_tenant_id()
+    summary = game_service.get_session(session_id, tenant_id=tenant_id)
+    return _session_response(summary)
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/start', methods=['POST'])
+@auth_required
+@handle_service_errors
+def start_session(session_id):
+    tenant_id = _current_tenant_id()
+    session_data = game_service.start_session(session_id, tenant_id=tenant_id)
+    return _session_response(session_data)
+
+
+@beer_game_api_bp.route(
+    '/sessions/<session_id>/rounds/<int:round_no>/decisions',
+    methods=['POST'],
+)
+@auth_required
+@handle_service_errors
+def submit_decision(session_id, round_no):
+    idempotency_key = request.headers.get('Idempotency-Key')
+    if idempotency_key is None or not str(idempotency_key).strip():
+        return _error_response('idempotency_key_required', 400)
+
+    payload = _json_payload()
+    if payload is None:
+        return _error_response('invalid_payload', 400)
+
+    team_id = payload.get('team_id') or payload.get('teamId')
+    if not team_id:
+        return _error_response('team_id_required', 400)
+
+    role = payload.get('role')
+    order_qty = payload.get(
+        'order_qty', payload.get('orderQty', payload.get('quantity'))
+    )
+    member_id = payload.get('member_id')
+    if member_id is None:
+        member_id = payload.get('memberId')
+    if member_id is None:
+        member_id = _current_user_id()
+
+    tenant_id = _current_tenant_id()
+    decision = game_service.submit_decision(
+        session_id=session_id,
+        round_no=round_no,
+        team_id=team_id,
+        role=role,
+        order_qty=order_qty,
+        member_id=member_id,
+        idempotency_key=str(idempotency_key).strip(),
+        tenant_id=tenant_id,
+    )
+    body = {'ok': True, 'decision': decision}
+    for key in (
+        'decision_id',
+        'session_id',
+        'round_no',
+        'team_id',
+        'member_id',
+        'idempotency_key',
+        'role',
+        'order_qty',
+        'payload',
+    ):
+        if key in decision:
+            body[key] = decision[key]
+    return jsonify(body), 200
+
+
+@beer_game_api_bp.route(
+    '/sessions/<session_id>/rounds/<int:round_no>/compute',
+    methods=['POST'],
+)
+@auth_required
+@handle_service_errors
+def compute_round(session_id, round_no):
+    tenant_id = _current_tenant_id()
+    summary = game_service.get_session(session_id, tenant_id=tenant_id)
+    facilitator_id = summary.get('facilitator_id')
+    current_user_id = _current_user_id()
+    if (
+        facilitator_id is None
+        or current_user_id is None
+        or str(facilitator_id) != str(current_user_id)
+    ):
+        return _error_response('facilitator_only', 403)
+
+    per_team_costs = game_service.compute_round(
+        session_id, round_no, tenant_id=tenant_id
+    )
+    updated = game_service.get_session(session_id, tenant_id=tenant_id)
+    return jsonify({
+        'ok': True,
+        'session_id': str(session_id),
+        'round_no': round_no,
+        'costs': per_team_costs,
+        'results': per_team_costs,
+        'session': updated,
+        'current_round': updated.get('current_round'),
+        'status': updated.get('status'),
+    }), 200
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/leaderboard', methods=['GET'])
+@auth_required
+@handle_service_errors
+def get_leaderboard(session_id):
+    tenant_id = _current_tenant_id()
+    leaderboard = game_service.get_leaderboard(
+        session_id, tenant_id=tenant_id
+    )
+    return jsonify({'ok': True, 'leaderboard': leaderboard}), 200
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/chart-data', methods=['GET'])
+@auth_required
+@handle_service_errors
+def get_chart_data(session_id):
+    tenant_id = _current_tenant_id()
+    chart_data = game_service.get_round_chart_data(
+        session_id, tenant_id=tenant_id
+    )
+    body = {'ok': True, **chart_data, 'chart_data': chart_data}
+    return jsonify(body), 200
