@@ -11,7 +11,7 @@ from functools import wraps
 from flask import Blueprint, current_app, jsonify, request, session
 
 from app.modules.auth import service as auth_service
-from app.services import game_service
+from app.services import beer_board_service, game_service
 
 beer_game_api_bp = Blueprint('beer_game_api', __name__)
 
@@ -679,4 +679,85 @@ def get_chart_data(session_id):
     if not is_fac:
         chart_data = _limited_participant_chart(chart_data, membership)
     body = {'ok': True, **chart_data, 'chart_data': chart_data}
+    return jsonify(body), 200
+
+
+def _canonical_board_role(raw_role):
+    if raw_role is None:
+        return None
+    lookup = {
+        role.lower(): role for role in
+        ('Retailer', 'Wholesaler', 'Distributor', 'Factory')
+    }
+    return lookup.get(str(raw_role).strip().lower())
+
+
+@beer_game_api_bp.route('/sessions/<session_id>/board', methods=['GET'])
+@auth_required
+@handle_service_errors
+def get_session_board(session_id):
+    """Participant-visible board; visibility is enforced server-side."""
+    tenant_id = _current_tenant_id()
+    summary, is_fac, membership = _access_context(session_id, tenant_id)
+    requested_role_raw = request.args.get('role')
+    requested_team_id = (
+        request.args.get('team_id') or request.args.get('teamId')
+    )
+    requested_role = _canonical_board_role(requested_role_raw)
+    if requested_role_raw and requested_role is None:
+        return _error_response('invalid_role', 400)
+
+    if membership is not None:
+        own_team_id = str(membership.get('team_id') or '')
+        own_role = _canonical_board_role(
+            membership.get('role_in_team')
+        )
+        if own_role is None:
+            return _error_response('role_required', 400)
+        if (
+            requested_team_id
+            and str(requested_team_id) != own_team_id
+        ):
+            return _error_response('team_mismatch', 403)
+        if requested_role and requested_role != own_role:
+            return _error_response('role_mismatch', 403)
+        team_id = own_team_id
+        role = own_role
+    elif is_fac:
+        teams = summary.get('teams') or []
+        team_id = requested_team_id
+        if not team_id and teams:
+            team_id = teams[0].get('team_id')
+        role = requested_role or 'Retailer'
+    else:
+        return _error_response('participant_membership_required', 403)
+
+    board = beer_board_service.get_board_data(
+        session_id,
+        tenant_id=tenant_id,
+        team_id=team_id,
+        role=role,
+        participant=True,
+    )
+    body = {'ok': True, **board, 'board': board}
+    return jsonify(body), 200
+
+
+@beer_game_api_bp.route(
+    '/sessions/<session_id>/board/facilitator', methods=['GET']
+)
+@auth_required
+@handle_service_errors
+def get_facilitator_board(session_id):
+    """Full unfiltered board for the session facilitator/super admin."""
+    tenant_id = _current_tenant_id()
+    _, error = _facilitator_gate(session_id, tenant_id)
+    if error is not None:
+        return error
+    board = beer_board_service.get_board_data(
+        session_id,
+        tenant_id=tenant_id,
+        participant=False,
+    )
+    body = {'ok': True, **board, 'board': board}
     return jsonify(body), 200

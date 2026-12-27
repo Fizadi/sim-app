@@ -19,7 +19,7 @@ from sqlalchemy import text
 
 from app.modules.beer_game import engine
 from app.modules.beer_game.translations import BEER_TRANSLATIONS
-from app.services import game_service
+from app.services import beer_board_service, game_service
 
 beer_game_bp = Blueprint('beer_game', __name__)
 
@@ -490,6 +490,10 @@ def session_dashboard(session_id):
     chart_data = game_service.get_round_chart_data(
         session_id, tenant_id=tenant_id
     )
+    board_data = beer_board_service.get_board_data(
+        session_id, tenant_id=tenant_id, participant=False
+    )
+    readiness = board_data.get('readiness') or {}
 
     teams = summary.get('teams') or []
     teams_count = len(teams)
@@ -541,6 +545,8 @@ def session_dashboard(session_id):
         leaderboard=leaderboard,
         last_round_cost_by_team=last_round_cost_by_team,
         chart_data=chart_data,
+        board_data=board_data,
+        readiness=readiness,
         current_round=current_round,
         total_rounds=total_rounds,
         status=status,
@@ -870,6 +876,13 @@ def session_play(session_id):
     state_info['submitted_qty'] = submitted_qty
 
     decision_round = current_round if current_round > 0 else 1
+    board_data = beer_board_service.get_board_data(
+        session_id,
+        tenant_id=tenant_id,
+        team_id=team_id,
+        role=role,
+        participant=True,
+    )
 
     return render_template(
         'beer/session_play.html',
@@ -888,6 +901,7 @@ def session_play(session_id):
         backlog=state_info['backlog'],
         last_inbound=state_info['last_inbound'],
         history=state_info['history'],
+        board_data=board_data,
         already_submitted=already_submitted,
         submitted_qty=submitted_qty,
         decision_round=decision_round,

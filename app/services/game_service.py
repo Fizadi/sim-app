@@ -2314,8 +2314,9 @@ def get_round_chart_data(session_id, tenant_id=None):
             cost_map[(str(team_id), round_no)] = _cost_breakdown_from_row(row)
 
         # Latest saved state per team gives orders vs demand history for the
-        # bullwhip chart.
+        # bullwhip chart; all states feed the inventory/backlog series.
         latest_state_by_team = {}
+        states_by_team_round = {}
         state_rows = _fetch_round_child_rows(
             db_session, 't_RoundStates', session_id, actual_tenant
         )
@@ -2325,7 +2326,7 @@ def get_round_chart_data(session_id, tenant_id=None):
             if team_id is None:
                 continue
             try:
-                round_no = int(
+                row_round_no = int(
                     _field(
                         data, 'RoundNo', 'RoundNumber', 'round_no',
                         default=0,
@@ -2333,18 +2334,24 @@ def get_round_chart_data(session_id, tenant_id=None):
                     or 0
                 )
             except (TypeError, ValueError):
-                round_no = 0
+                row_round_no = 0
             team_key = str(team_id)
+            state = _parse_json(
+                _field(data, 'StateJson', 'StateJSON', 'state_json'),
+                None,
+            )
+            if not isinstance(state, dict):
+                continue
+            round_no = row_round_no
+            if state.get('round') is not None:
+                try:
+                    round_no = int(state.get('round'))
+                except (TypeError, ValueError):
+                    round_no = row_round_no
+            states_by_team_round.setdefault(team_key, {})[round_no] = state
             previous = latest_state_by_team.get(team_key)
             if previous is None or round_no >= previous[0]:
-                state = _parse_json(
-                    _field(
-                        data, 'StateJson', 'StateJSON', 'state_json'
-                    ),
-                    None,
-                )
-                if isinstance(state, dict):
-                    latest_state_by_team[team_key] = (round_no, state)
+                latest_state_by_team[team_key] = (round_no, state)
 
         # Per-role order history from t_Decisions + t_Rounds.
         decision_rows = _fetch_round_child_rows(
@@ -2440,6 +2447,9 @@ def get_round_chart_data(session_id, tenant_id=None):
             has_decisions = bool(team_decisions)
             orders_by_role = {role: [] for role in engine.ROLES}
             demand_series = []
+            inventory_series = []
+            backlog_series = []
+            team_states = states_by_team_round.get(str(team_id), {})
             for round_no in debrief_rounds:
                 for role in engine.ROLES:
                     if has_decisions:
@@ -2454,6 +2464,35 @@ def get_round_chart_data(session_id, tenant_id=None):
                     orders_by_role[role].append(float(value or 0.0))
                 demand_value = engine._customer_demand(scenario, round_no)
                 demand_series.append(float(demand_value or 0.0))
+                state = team_states.get(round_no) or {}
+                state_roles = (
+                    state.get('roles') if isinstance(state, dict) else {}
+                )
+                inv_total = 0.0
+                backlog_total = 0.0
+                if isinstance(state_roles, dict):
+                    for role in engine.ROLES:
+                        role_state = {}
+                        for key, value in state_roles.items():
+                            if str(key).lower() == role.lower() and isinstance(
+                                value, dict
+                            ):
+                                role_state = value
+                                break
+                        inv_hist = role_state.get('inventory_history')
+                        if isinstance(inv_hist, list) and inv_hist:
+                            inv_total += float(inv_hist[-1] or 0)
+                        else:
+                            inv_total += float(role_state.get('inventory') or 0)
+                        backlog_hist = role_state.get('backlog_history')
+                        if isinstance(backlog_hist, list) and backlog_hist:
+                            backlog_total += float(backlog_hist[-1] or 0)
+                        else:
+                            backlog_total += float(
+                                role_state.get('backlog') or 0
+                            )
+                inventory_series.append(inv_total)
+                backlog_series.append(backlog_total)
             role_totals = [
                 sum(orders_by_role[role][idx]
                     for role in engine.ROLES)
@@ -2485,6 +2524,8 @@ def get_round_chart_data(session_id, tenant_id=None):
                 'labels': [f'Round {r}' for r in debrief_rounds],
                 'orders': role_totals,
                 'demand': demand_series,
+                'inventory': inventory_series,
+                'backlog': backlog_series,
                 'orders_by_role': orders_by_role,
                 'bullwhip_ratio': bullwhip_ratio,
                 'demand_variance': demand_variance,
@@ -2512,6 +2553,8 @@ def get_round_chart_data(session_id, tenant_id=None):
                 'cumulative_cost': cumulative,
                 'orders': role_totals,
                 'demand': demand_series,
+                'inventory': inventory_series,
+                'backlog': backlog_series,
                 'orders_by_role': orders_by_role,
                 'bullwhip_ratio': bullwhip_ratio,
             })

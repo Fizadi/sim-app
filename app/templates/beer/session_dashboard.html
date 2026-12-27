@@ -19,13 +19,26 @@
 {% set not_started_text = get_translation('sim.beer.dashboard.not_started', beer_fallbacks['sim.beer.dashboard.not_started']) %}
 {% set compute_key = 'sim.beer.actions.compute_round' %}
 {% set compute_label = get_translation(compute_key, beer_fallbacks[compute_key]) %}
+{% set board = board_data or {} %}
+{% set fac_teams = board.get('teams') or [] %}
+{% set board_roles = board.get('roles') or ['Retailer', 'Wholesaler', 'Distributor', 'Factory'] %}
+{% set require_all = board.get('require_all_teams', False) %}
+{% set all_ready = readiness.get('ready', True) if readiness else True %}
+{% set gate_blocked = require_all and not all_ready %}
+
+{% macro fac_role_title(role_name) -%}
+  {%- set rkey = 'sim.beer.role.' ~ role_name|lower -%}
+  {{- get_translation(rkey, beer_fallbacks.get(rkey, role_name)) -}}
+{%- endmacro %}
 
 <div id="beer-dashboard"
      data-session-id="{{ session_id }}"
      data-session-url="{{ url_for('beer_game_api.get_session', session_id=session_id) }}"
+     data-board-url="{{ url_for('beer_game_api.get_facilitator_board', session_id=session_id) }}"
      data-status="{{ status }}"
      data-current-round="{{ current_round }}"
-     data-total-rounds="{{ total_rounds or 0 }}">
+     data-total-rounds="{{ total_rounds or 0 }}"
+     data-require-all-teams="{{ 'true' if require_all else 'false' }}">
 
   <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3">
     <div>
@@ -45,11 +58,14 @@
         </span>
       </div>
     </div>
-    <div class="d-flex flex-wrap gap-2">
+  </div>
+
+  <div class="beer-control-bar mb-4" id="facilitator-control-bar">
+    <div class="d-flex flex-wrap align-items-center gap-2">
       <button type="button" class="btn btn-primary {% if status_key != 'draft' %}d-none{% endif %}" id="btn-start-session">
         {{ get_translation('sim.beer.actions.start_session', beer_fallbacks['sim.beer.actions.start_session']) }}
       </button>
-      <button type="button" class="btn btn-success" id="btn-compute-round" {% if status_key != 'running' %}disabled{% endif %}>
+      <button type="button" class="btn btn-success" id="btn-compute-round" {% if status_key != 'running' or gate_blocked %}disabled{% endif %}>
         <span id="compute-round-label">{{ compute_label }}{% if status_key == 'running' and next_round_number %} {{ next_round_number }}{% endif %}</span>
       </button>
       <button type="button" class="btn btn-warning {% if status_key != 'running' %}d-none{% endif %}" id="btn-pause-session">
@@ -67,6 +83,25 @@
       <button type="button" class="btn btn-outline-primary" id="btn-open-add-team">
         {{ get_translation('sim.beer.actions.add_team', beer_fallbacks['sim.beer.actions.add_team']) }}
       </button>
+    </div>
+    <div class="d-flex flex-wrap align-items-center gap-2 mt-2 small">
+      <span id="compute-readiness" class="badge {% if require_all %}{% if all_ready %}bg-success{% else %}bg-warning text-dark{% endif %}{% else %}bg-secondary d-none{% endif %}">
+        {% if require_all %}
+          {% if all_ready %}
+            {{ get_translation('sim.beer.dashboard.all_teams_ready', beer_fallbacks.get('sim.beer.dashboard.all_teams_ready', 'All teams submitted')) }}
+          {% else %}
+            {{ get_translation('sim.beer.dashboard.waiting_for_teams', beer_fallbacks.get('sim.beer.dashboard.waiting_for_teams', 'Waiting for all teams to submit')) }}
+          {% endif %}
+        {% endif %}
+      </span>
+      <span id="compute-readiness-hint" class="text-muted {% if not require_all %}d-none{% endif %}">
+        {{ get_translation('sim.beer.dashboard.compute_disabled_hint', beer_fallbacks.get('sim.beer.dashboard.compute_disabled_hint', 'Compute is disabled until every team has submitted all role decisions.')) }}
+      </span>
+      {% if board.get('shock', {}).get('round') %}
+      <span class="badge bg-info text-dark">
+        {{ get_translation('sim.beer.dashboard.shock_round', beer_fallbacks.get('sim.beer.dashboard.shock_round', 'Demand shock in round {round}')).replace('{round}', board.get('shock', {}).get('round')|string) }}
+      </span>
+      {% endif %}
     </div>
   </div>
 
@@ -99,6 +134,88 @@
       </div>
     </div>
   </div>
+
+  <!-- Live physical board: teams (rows) x 4 roles (columns) -->
+  <section class="card border-0 shadow-sm mb-4" id="facilitator-board-section">
+    <div class="card-body">
+      <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <h2 class="h5 mb-0">{{ get_translation('sim.beer.dashboard.board_title', beer_fallbacks.get('sim.beer.dashboard.board_title', 'Live physical board')) }}</h2>
+        <span class="small text-muted">
+          {{ get_translation('sim.beer.board.customer_demand', beer_fallbacks.get('sim.beer.board.customer_demand', 'Customer demand')) }}:
+          <strong>{{ board.get('customer_demand', 0) }}</strong>
+          {% if board.get('is_shock_round') %}
+          <span class="badge bg-warning text-dark">{{ get_translation('sim.beer.board.shock_demand', beer_fallbacks.get('sim.beer.board.shock_demand', 'Demand shock')) }}</span>
+          {% endif %}
+        </span>
+      </div>
+      <div id="facilitator-board" class="beer-fac-board" aria-live="polite">
+        {% if fac_teams %}
+          {% for team_board in fac_teams %}
+          {% set team_roles_map = team_board.get('roles') or {} %}
+          <div class="beer-fac-team-row" data-team-id="{{ team_board.get('team_id') }}">
+            <div class="beer-fac-team-head">
+              <span>
+                <span class="team-color-dot" style="background-color: {{ team_board.get('color_hex') or '#6c757d' }}"></span>{{ team_board.get('name') }}
+              </span>
+              <span class="small text-muted">
+                {{ get_translation('sim.beer.kpi.total_cost', beer_fallbacks.get('sim.beer.kpi.total_cost', 'Total cost')) }}:
+                <strong>{{ '%.2f'|format(team_board.get('cumulative_cost') or 0) }}</strong>
+              </span>
+            </div>
+            <div class="beer-fac-role-cards">
+              {% for role_name in board_roles %}
+                {% set role_data = team_roles_map.get(role_name, {}) %}
+                {% set inventory_val = role_data.get('inventory') or 0 %}
+                {% set backlog_val = role_data.get('backlog') or 0 %}
+                {% set to_next = role_data.get('in_transit_to_next') or {} %}
+                {% set from_prev = role_data.get('in_transit_from_prev') or {} %}
+                <div class="beer-mini-card {% if (inventory_val|float) > 0 %}beer-mini-inv-positive{% else %}beer-mini-inv-zero{% endif %} {% if (backlog_val|float) > 0 %}beer-mini-backlog-alert{% endif %}"
+                     data-role="{{ role_name }}">
+                  <div class="beer-mini-title">{{ fac_role_title(role_name) }}</div>
+                  <div class="beer-mini-grid">
+                    <div>
+                      <span class="beer-mini-label">{{ get_translation('sim.beer.dashboard.inventory', beer_fallbacks.get('sim.beer.dashboard.inventory', 'Inventory')) }}</span>
+                      <span class="beer-mini-value">{{ role_data.get('inventory', 0) }}</span>
+                    </div>
+                    <div>
+                      <span class="beer-mini-label">{{ get_translation('sim.beer.dashboard.backlog', beer_fallbacks.get('sim.beer.dashboard.backlog', 'Backlog')) }}</span>
+                      <span class="beer-mini-value">{{ role_data.get('backlog', 0) }}</span>
+                    </div>
+                    <div>
+                      <span class="beer-mini-label">{{ get_translation('sim.beer.dashboard.order', beer_fallbacks.get('sim.beer.dashboard.order', 'Order')) }}</span>
+                      <span class="beer-mini-value">{{ role_data.get('order') if role_data.get('order') is not none else '—' }}</span>
+                    </div>
+                    <div>
+                      <span class="beer-mini-label">{{ get_translation('sim.beer.play.cost', beer_fallbacks.get('sim.beer.play.cost', 'Cost')) }}</span>
+                      <span class="beer-mini-value">{{ '%.2f'|format(role_data.get('cumulative_cost') or 0) }}</span>
+                    </div>
+                    <div>
+                      <span class="beer-mini-label">{{ get_translation('sim.beer.dashboard.to_next', beer_fallbacks.get('sim.beer.dashboard.to_next', 'To next')) }}</span>
+                      <span class="beer-mini-value">{{ to_next.get('total', 0) if to_next.get('total') is not none else 0 }}</span>
+                    </div>
+                    <div>
+                      <span class="beer-mini-label">{{ get_translation('sim.beer.dashboard.from_prev', beer_fallbacks.get('sim.beer.dashboard.from_prev', 'From prev')) }}</span>
+                      <span class="beer-mini-value">{{ from_prev.get('total', 0) if from_prev.get('total') is not none else 0 }}</span>
+                    </div>
+                  </div>
+                  {% if role_name == 'Factory' %}
+                  <div class="small text-muted mt-1">
+                    {{ get_translation('sim.beer.board.factory_produces', beer_fallbacks.get('sim.beer.board.factory_produces', 'Factory produces {n} units per round')).replace('{n}', (team_board.get('factory_production_per_round') or 0)|string) }}
+                  </div>
+                  {% endif %}
+                </div>
+              {% endfor %}
+            </div>
+          </div>
+          {% endfor %}
+        {% else %}
+          <div class="text-center text-muted py-3">
+            {{ get_translation('sim.beer.common.no_data', beer_fallbacks.get('sim.beer.common.no_data', 'No data available')) }}
+          </div>
+        {% endif %}
+      </div>
+    </div>
+  </section>
 
   <!-- Leaderboard -->
   <section class="card border-0 shadow-sm mb-4">
@@ -173,6 +290,10 @@
             </div>
           </div>
           <div class="chart-box"><canvas id="chart-order-demand"></canvas></div>
+          <div class="mt-3">
+            <h3 class="h6 mb-2">{{ get_translation('sim.beer.dashboard.chart_inventory_backlog', beer_fallbacks.get('sim.beer.dashboard.chart_inventory_backlog', 'Inventory vs backlog per round')) }}</h3>
+            <div class="chart-box"><canvas id="chart-inventory-backlog"></canvas></div>
+          </div>
           <div class="row g-3 mt-3">
             <div class="col-12 col-xl-6">
               <h3 class="h6 mb-2">{{ get_translation('sim.beer.dashboard.chart_role_orders', beer_fallbacks['sim.beer.dashboard.chart_role_orders']) }}</h3>
@@ -265,7 +386,7 @@
   </div>
 </div>
 
-<script type="application/json" id="beer-dashboard-data">{{ {'chart_data': chart_data, 'leaderboard': leaderboard}|tojson }}</script>
+<script type="application/json" id="beer-dashboard-data">{{ {'chart_data': chart_data, 'leaderboard': leaderboard, 'board': board_data}|tojson }}</script>
 {% endblock %}
 
 {% block scripts %}
@@ -280,10 +401,30 @@
   const trans = {{ trans|tojson }};
   const fallbacks = {{ beer_fallbacks|tojson }};
   const sessionUrl = root.dataset.sessionUrl;
+  const boardUrl = root.dataset.boardUrl;
   const PALETTE = ['#e74c3c', '#3498db', '#2ecc71', '#f1c40f', '#9b59b6', '#1abc9c'];
+  const ROLE_COLORS = ['#e74c3c', '#3498db', '#2ecc71', '#f1c40f'];
 
   function t(key, fallback) {
     return trans[key] || fallbacks[key] || fallback || key;
+  }
+
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function (ch) {
+      return ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[ch];
+    });
+  }
+
+  function fill(pattern, vars) {
+    let text = String(pattern || '');
+    Object.keys(vars || {}).forEach(function (key) {
+      text = text.replace('{' + key + '}', String(vars[key]));
+    });
+    return text;
+  }
+
+  function roleTitle(role) {
+    return t('sim.beer.role.' + String(role || '').toLowerCase(), role);
   }
 
   function formatCost(value) {
@@ -304,19 +445,25 @@
     status: root.dataset.status || 'Draft',
     currentRound: Number(root.dataset.currentRound || 0),
     totalRounds: Number(root.dataset.totalRounds || 0),
+    requireAllTeams: root.dataset.requireAllTeams === 'true',
     chartData: initialData.chart_data || {rounds: [], labels: [], datasets: [], order_demand: {}, bullwhip: {roles: [], teams: {}}},
     leaderboard: initialData.leaderboard || [],
+    board: initialData.board || {},
     roundCostChart: null,
     cumulativeChart: null,
     orderDemandChart: null,
     roleOrdersChart: null,
-    varianceChart: null
+    varianceChart: null,
+    inventoryBacklogChart: null
   };
 
   const alertBox = document.getElementById('dashboard-alert');
   const liveIndicator = document.getElementById('live-indicator');
   const liveText = document.getElementById('live-indicator-text');
   const bullwhipSelect = document.getElementById('bullwhip-team');
+  const facilitatorBoardEl = document.getElementById('facilitator-board');
+  const computeReadinessEl = document.getElementById('compute-readiness');
+  const computeReadinessHintEl = document.getElementById('compute-readiness-hint');
   const modalElement = document.getElementById('addTeamModal');
   const addTeamForm = document.getElementById('add-team-form');
   const shockModalElement = document.getElementById('shockModal');
@@ -406,7 +553,7 @@
   }
 
   function destroyCharts() {
-    ['roundCostChart', 'cumulativeChart', 'orderDemandChart', 'roleOrdersChart', 'varianceChart'].forEach(function (key) {
+    ['roundCostChart', 'cumulativeChart', 'orderDemandChart', 'roleOrdersChart', 'varianceChart', 'inventoryBacklogChart'].forEach(function (key) {
       if (state[key]) {
         state[key].destroy();
         state[key] = null;
@@ -448,34 +595,46 @@
     const canvas = document.getElementById('chart-cumulative');
     if (!canvas || typeof Chart === 'undefined') return;
     const datasets = chartData.datasets || [];
-    const labels = datasets.map(function (dataset) {
-      return dataset.label || dataset.team_name || '';
-    });
-    const values = datasets.map(function (dataset, index) {
-      const cumulative = dataset.cumulative_cost || [];
-      if (cumulative.length) return Number(cumulative[cumulative.length - 1] || 0);
-      return (dataset.data || []).reduce(function (sum, item) {
-        return sum + Number(item || 0);
-      }, 0);
-    });
-    const colors = datasets.map(function (dataset, index) {
-      return dataset.color_hex || PALETTE[index % PALETTE.length];
+    let labels = chartData.labels || [];
+    const maxLen = datasets.reduce(function (longest, dataset) {
+      return Math.max(longest, (dataset.cumulative_cost || dataset.data || []).length);
+    }, 0);
+    if (!labels.length && maxLen) {
+      labels = Array.from({length: maxLen}, function (_, index) {
+        return t('sim.beer.common.round', 'Round') + ' ' + (index + 1);
+      });
+    }
+    const chartDatasets = datasets.map(function (dataset, index) {
+      const color = dataset.color_hex || PALETTE[index % PALETTE.length];
+      let cumulative = Array.isArray(dataset.cumulative_cost) ? dataset.cumulative_cost.map(Number) : [];
+      if (!cumulative.length) {
+        let running = 0;
+        cumulative = (dataset.data || []).map(function (item) {
+          running += Number(item || 0);
+          return running;
+        });
+      }
+      return {
+        label: dataset.label || dataset.team_name || '',
+        data: cumulative,
+        borderColor: color,
+        backgroundColor: color,
+        tension: 0.25,
+        fill: false,
+        pointRadius: 3
+      };
     });
     state.cumulativeChart = new Chart(canvas.getContext('2d'), {
-      type: 'bar',
+      type: 'line',
       data: {
         labels: labels,
-        datasets: [{
-          label: t('sim.beer.kpi.total_cost', 'Total cost'),
-          data: values,
-          backgroundColor: colors,
-          borderRadius: 4
-        }]
+        datasets: chartDatasets
       },
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: {legend: {display: false}},
+        interaction: {mode: 'index', intersect: false},
+        plugins: {legend: {position: 'bottom'}},
         scales: {y: {beginAtZero: true}}
       }
     });
@@ -541,6 +700,53 @@
             borderDash: [6, 4],
             tension: 0.2,
             fill: false
+          }
+        ]
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: {mode: 'index', intersect: false},
+        plugins: {legend: {position: 'bottom'}},
+        scales: {y: {beginAtZero: true}}
+      }
+    });
+  }
+
+  function buildInventoryBacklogChart(chartData, teamId) {
+    const canvas = document.getElementById('chart-inventory-backlog');
+    if (!canvas || typeof Chart === 'undefined') return;
+    const datasets = chartData.datasets || [];
+    const selected = datasets.find(function (dataset) {
+      return String(dataset.team_id) === String(teamId);
+    });
+    if (!selected) return;
+    const orderDemand = (chartData.order_demand || {})[String(teamId)] || {};
+    const labels = orderDemand.labels || chartData.labels || [];
+    const inventory = orderDemand.inventory || selected.inventory || [];
+    const backlog = orderDemand.backlog || selected.backlog || [];
+    state.inventoryBacklogChart = new Chart(canvas.getContext('2d'), {
+      type: 'line',
+      data: {
+        labels: labels,
+        datasets: [
+          {
+            label: t('sim.beer.dashboard.inventory', 'Inventory'),
+            data: inventory,
+            borderColor: '#198754',
+            backgroundColor: 'rgba(25, 135, 84, 0.14)',
+            tension: 0.2,
+            fill: true,
+            pointRadius: 2
+          },
+          {
+            label: t('sim.beer.dashboard.backlog', 'Backlog'),
+            data: backlog,
+            borderColor: '#dc3545',
+            backgroundColor: 'rgba(220, 53, 69, 0.14)',
+            tension: 0.2,
+            fill: true,
+            pointRadius: 2
           }
         ]
       },
@@ -629,12 +835,76 @@
     const selectedTeam = populateBullwhipSelect(chartData);
     if (selectedTeam) {
       buildOrderDemandChart(chartData, selectedTeam);
+      buildInventoryBacklogChart(chartData, selectedTeam);
       buildRoleOrdersChart(chartData, selectedTeam);
       buildVarianceChart(chartData, selectedTeam);
     }
   }
 
-  function updateControlsAndKpis(sessionJson, leaderboard, chartData) {
+  function renderFacilitatorBoard(board) {
+    if (!facilitatorBoardEl || !board) return;
+    const teams = board.teams || [];
+    const roles = board.roles || ['Retailer', 'Wholesaler', 'Distributor', 'Factory'];
+    if (!teams.length) {
+      facilitatorBoardEl.innerHTML = '<div class="text-center text-muted py-3">' +
+        escapeHtml(t('sim.beer.common.no_data', 'No data available')) + '</div>';
+      return;
+    }
+    const html = teams.map(function (team) {
+      const teamId = team.team_id || '';
+      const color = team.color_hex || '#6c757d';
+      const rolesMap = team.roles || {};
+      const roleCards = roles.map(function (role) {
+        const data = rolesMap[role] || {};
+        const inventory = Number(data.inventory || 0);
+        const backlog = Number(data.backlog || 0);
+        const toNext = data.in_transit_to_next || {};
+        const fromPrev = data.in_transit_from_prev || {};
+        const toNextTotal = toNext.total === null || toNext.total === undefined ? 0 : toNext.total;
+        const fromPrevTotal = fromPrev.total === null || fromPrev.total === undefined ? 0 : fromPrev.total;
+        const orderText = data.order === null || data.order === undefined ? '—' : data.order;
+        const classes = 'beer-mini-card ' +
+          (inventory > 0 ? 'beer-mini-inv-positive' : 'beer-mini-inv-zero') +
+          (backlog > 0 ? ' beer-mini-backlog-alert' : '');
+        const factoryHtml = role === 'Factory'
+          ? '<div class="small text-muted mt-1">' + escapeHtml(fill(
+              t('sim.beer.board.factory_produces', 'Factory produces {n} units per round'),
+              {n: team.factory_production_per_round === null || team.factory_production_per_round === undefined ? 0 : team.factory_production_per_round}
+            )) + '</div>'
+          : '';
+        return '<div class="' + classes + '" data-role="' + escapeHtml(role) + '">' +
+          '<div class="beer-mini-title">' + escapeHtml(roleTitle(role)) + '</div>' +
+          '<div class="beer-mini-grid">' +
+            '<div><span class="beer-mini-label">' + escapeHtml(t('sim.beer.dashboard.inventory', 'Inventory')) + '</span>' +
+              '<span class="beer-mini-value">' + escapeHtml(data.inventory === null || data.inventory === undefined ? 0 : data.inventory) + '</span></div>' +
+            '<div><span class="beer-mini-label">' + escapeHtml(t('sim.beer.dashboard.backlog', 'Backlog')) + '</span>' +
+              '<span class="beer-mini-value">' + escapeHtml(data.backlog === null || data.backlog === undefined ? 0 : data.backlog) + '</span></div>' +
+            '<div><span class="beer-mini-label">' + escapeHtml(t('sim.beer.dashboard.order', 'Order')) + '</span>' +
+              '<span class="beer-mini-value">' + escapeHtml(orderText) + '</span></div>' +
+            '<div><span class="beer-mini-label">' + escapeHtml(t('sim.beer.play.cost', 'Cost')) + '</span>' +
+              '<span class="beer-mini-value">' + escapeHtml(formatCost(data.cumulative_cost || 0)) + '</span></div>' +
+            '<div><span class="beer-mini-label">' + escapeHtml(t('sim.beer.dashboard.to_next', 'To next')) + '</span>' +
+              '<span class="beer-mini-value">' + escapeHtml(toNextTotal) + '</span></div>' +
+            '<div><span class="beer-mini-label">' + escapeHtml(t('sim.beer.dashboard.from_prev', 'From prev')) + '</span>' +
+              '<span class="beer-mini-value">' + escapeHtml(fromPrevTotal) + '</span></div>' +
+          '</div>' + factoryHtml +
+        '</div>';
+      }).join('');
+      return '<div class="beer-fac-team-row" data-team-id="' + escapeHtml(teamId) + '">' +
+        '<div class="beer-fac-team-head">' +
+          '<span><span class="team-color-dot" style="background-color: ' + escapeHtml(color) + '"></span>' +
+            escapeHtml(team.name || team.team_name || '') + '</span>' +
+          '<span class="small text-muted">' +
+            escapeHtml(t('sim.beer.kpi.total_cost', 'Total cost')) + ': <strong>' +
+            escapeHtml(formatCost(team.cumulative_cost || 0)) + '</strong></span>' +
+        '</div>' +
+        '<div class="beer-fac-role-cards">' + roleCards + '</div>' +
+      '</div>';
+    }).join('');
+    facilitatorBoardEl.innerHTML = html;
+  }
+
+  function updateControlsAndKpis(sessionJson, leaderboard, chartData, board) {
     const status = sessionJson.status || 'Draft';
     const currentRound = Number(sessionJson.current_round || 0);
     const totalRounds = Number(sessionJson.total_rounds || state.totalRounds || 0);
@@ -663,8 +933,34 @@
       startBtn.classList.toggle('d-none', statusKey !== 'draft');
       startBtn.disabled = statusKey !== 'draft';
     }
+    const activeBoard = board || state.board || {};
+    const requireAll = activeBoard.require_all_teams === true || state.requireAllTeams === true;
+    const readiness = activeBoard.readiness || null;
+    const allReady = !readiness || readiness.ready !== false;
+    const gateBlocked = requireAll && !allReady;
     if (computeBtn) {
-      computeBtn.disabled = statusKey !== 'running' || currentRound < 1;
+      computeBtn.disabled = statusKey !== 'running' || currentRound < 1 || gateBlocked;
+      computeBtn.title = gateBlocked
+        ? t('sim.beer.dashboard.compute_disabled_hint', 'Compute is disabled until every team has submitted all role decisions.')
+        : '';
+    }
+    if (computeReadinessEl) {
+      if (!requireAll) {
+        computeReadinessEl.className = 'badge bg-secondary d-none';
+        computeReadinessEl.textContent = '';
+      } else if (allReady) {
+        computeReadinessEl.className = 'badge bg-success';
+        computeReadinessEl.textContent = t('sim.beer.dashboard.all_teams_ready', 'All teams submitted');
+      } else {
+        computeReadinessEl.className = 'badge bg-warning text-dark';
+        computeReadinessEl.textContent = t('sim.beer.dashboard.waiting_for_teams', 'Waiting for all teams to submit');
+      }
+    }
+    if (computeReadinessHintEl) {
+      computeReadinessHintEl.classList.toggle('d-none', !requireAll);
+      computeReadinessHintEl.textContent = requireAll
+        ? t('sim.beer.dashboard.compute_disabled_hint', 'Compute is disabled until every team has submitted all role decisions.')
+        : '';
     }
     if (pauseBtn) {
       pauseBtn.classList.toggle('d-none', statusKey !== 'running');
@@ -737,17 +1033,21 @@
       const responses = await Promise.all([
         fetch(sessionUrl, {credentials: 'same-origin'}),
         fetch(sessionUrl + '/leaderboard', {credentials: 'same-origin'}),
-        fetch(sessionUrl + '/chart-data', {credentials: 'same-origin'})
+        fetch(sessionUrl + '/chart-data', {credentials: 'same-origin'}),
+        fetch(boardUrl, {credentials: 'same-origin'})
       ]);
       const sessionJson = await readJson(responses[0]);
       const leaderboardJson = await readJson(responses[1]);
       const chartJson = await readJson(responses[2]);
+      const boardJson = await readJson(responses[3]);
 
       state.chartData = chartJson.chart_data || chartJson;
       state.leaderboard = leaderboardJson.leaderboard || [];
+      state.board = boardJson.board || boardJson;
 
-      updateControlsAndKpis(sessionJson, state.leaderboard, state.chartData);
+      updateControlsAndKpis(sessionJson, state.leaderboard, state.chartData, state.board);
       renderLeaderboard(state.leaderboard, state.chartData);
+      renderFacilitatorBoard(state.board);
       buildCharts(state.chartData);
     } catch (err) {
       if (showErrors) {
@@ -785,6 +1085,15 @@
     return readJson(response);
   }
 
+  function computeDisabledByState() {
+    const statusKey = String(state.status || '').toLowerCase();
+    const activeBoard = state.board || {};
+    const requireAll = activeBoard.require_all_teams === true || state.requireAllTeams === true;
+    const readiness = activeBoard.readiness || null;
+    const allReady = !readiness || readiness.ready !== false;
+    return statusKey !== 'running' || Number(state.currentRound || 0) < 1 || (requireAll && !allReady);
+  }
+
   async function computeRound() {
     hideAlert();
     const roundNo = Number(state.currentRound || 0);
@@ -801,7 +1110,7 @@
           'Not all teams have submitted all role decisions. Force compute this round?'
         ));
         if (!proceed) {
-          if (button) button.disabled = false;
+          if (button) button.disabled = computeDisabledByState();
           return;
         }
         await requestCompute(roundNo, true);
@@ -820,7 +1129,7 @@
       await refreshDashboard(false);
     } catch (err) {
       showAlert(err.message || t('sim.beer.dashboard.error_generic', 'Operation failed'), true);
-      if (button) button.disabled = false;
+      if (button) button.disabled = computeDisabledByState();
     }
   }
 
@@ -937,25 +1246,27 @@
   if (addTeamForm) addTeamForm.addEventListener('submit', submitAddTeam);
   if (bullwhipSelect) {
     bullwhipSelect.addEventListener('change', function () {
-      ['orderDemandChart', 'roleOrdersChart', 'varianceChart'].forEach(function (key) {
+      ['orderDemandChart', 'inventoryBacklogChart', 'roleOrdersChart', 'varianceChart'].forEach(function (key) {
         if (state[key]) {
           state[key].destroy();
           state[key] = null;
         }
       });
       buildOrderDemandChart(state.chartData, bullwhipSelect.value);
+      buildInventoryBacklogChart(state.chartData, bullwhipSelect.value);
       buildRoleOrdersChart(state.chartData, bullwhipSelect.value);
       buildVarianceChart(state.chartData, bullwhipSelect.value);
     });
   }
 
-  // Initial chart render from server-provided data.
+  // Initial chart and physical-board render from server-provided data.
   buildCharts(state.chartData);
+  renderFacilitatorBoard(state.board);
 
-  // Auto-refresh every 3 seconds.
+  // Auto-refresh every 5 seconds.
   window.setInterval(function () {
     refreshDashboard(false);
-  }, 3000);
+  }, 5000);
 })();
 </script>
 {% endblock %}

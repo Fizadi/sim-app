@@ -13,133 +13,256 @@
 
 {% block content %}
 {% set status_key = (status or 'Draft')|lower %}
-{% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else 'bg-primary') %}
-{% set role_key_translation = 'sim.beer.role.' ~ role_key %}
-{% set can_order = status_key == 'running' and current_round > 0 %}
+{% set badge_class = 'bg-secondary' if status_key == 'draft' else ('bg-success' if status_key == 'running' else ('bg-warning text-dark' if status_key == 'paused' else 'bg-primary')) %}
+{% set board = board_data or {} %}
+{% set roles = board.get('roles') or ['Retailer', 'Wholesaler', 'Distributor', 'Factory'] %}
+{% set teams = board.get('teams') or [] %}
+{% set team_board = teams[0] if teams else {} %}
+{% set team_roles = team_board.get('roles') or {} %}
+{% set pipes = team_board.get('pipes') or [] %}
+{% set own_role = board.get('viewer_role') or role %}
+{% set is_shock_round = board.get('is_shock_round') %}
+{% set customer_demand = board.get('customer_demand', 0) %}
+{% set can_submit_window = status_key == 'running' and current_round > 0 %}
+{% set submitted_now = already_submitted %}
+{% set team_history = team_board.get('history') or [] %}
+{% set cumulative_cost = team_board.get('cumulative_cost', 0) %}
+{% set factory_prod = team_board.get('factory_production_per_round') %}
+{% set arrives_key = 'sim.beer.board.arrives_in' %}
+{% set arrives_pattern = get_translation(arrives_key, beer_fallbacks.get(arrives_key, 'arrives in {rounds} rounds')) %}
+
+{% macro role_title(role_name) -%}
+  {%- set rkey = 'sim.beer.role.' ~ role_name|lower -%}
+  {{- get_translation(rkey, beer_fallbacks.get(rkey, role_name)) -}}
+{%- endmacro %}
+
+{% macro transit_value(transit) -%}
+  {%- if transit and transit.get('visible', True) and not transit.get('hidden', False) and transit.get('total') is not none -%}
+    {{- transit.get('total') -}}
+  {%- else -%}?{%- endif -%}
+{%- endmacro %}
 
 <div id="beer-play"
      data-session-id="{{ session_id }}"
      data-team-id="{{ team_id }}"
      data-role="{{ role }}"
      data-round-no="{{ current_round }}"
-     data-status="{{ status }}">
+     data-decision-round="{{ decision_round }}"
+     data-status="{{ status }}"
+     data-direction="{{ direction }}"
+     data-board-url="{{ url_for('beer_game_api.get_session_board', session_id=session_id) }}">
+
   <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3">
     <div>
       <h1 class="h3 mb-1">{{ team_name }}</h1>
       <div class="d-flex flex-wrap align-items-center gap-2 small text-muted">
         <span>{{ get_translation('sim.beer.play.title', beer_fallbacks['sim.beer.play.title']) }}</span>
-        <span class="badge {{ badge_class }}">
+        <span class="badge {{ badge_class }}" id="play-status-badge">
           {{ get_translation('sim.beer.status.' ~ status_key, beer_fallbacks.get('sim.beer.status.' ~ status_key, status)) }}
         </span>
+        <span id="play-round-text">
+          {{ get_translation('sim.beer.common.round', beer_fallbacks['sim.beer.common.round']) }} {{ board.get('round_no') or current_round }}{% if total_rounds %} / {{ total_rounds }}{% endif %}
+        </span>
+        <span class="badge bg-primary">{{ role_title(role) }}</span>
       </div>
     </div>
   </div>
 
   <div id="play-alert" class="alert d-none" role="alert"></div>
-
-  <!-- Participant KPIs: transparent, responsive -->
-  <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 g-3 mb-4">
-    <div class="col">
-      <div class="kpi-card">
-        <div class="kpi-label">{{ get_translation('sim.beer.play.team', beer_fallbacks['sim.beer.play.team']) }}</div>
-        <div class="kpi-value">
-          <span class="team-color-dot" style="background-color: {{ team_color }}"></span>{{ team_name }}
-        </div>
-      </div>
-    </div>
-    <div class="col">
-      <div class="kpi-card">
-        <div class="kpi-label">{{ get_translation('sim.beer.play.my_role', beer_fallbacks['sim.beer.play.my_role']) }}</div>
-        <div class="kpi-value">{{ get_translation(role_key_translation, beer_fallbacks.get(role_key_translation, role)) }}</div>
-      </div>
-    </div>
-    <div class="col">
-      <div class="kpi-card">
-        <div class="kpi-label">{{ get_translation('sim.beer.play.current_round', beer_fallbacks['sim.beer.play.current_round']) }}</div>
-        <div class="kpi-value">{{ current_round }}{% if total_rounds %} / {{ total_rounds }}{% endif %}</div>
-      </div>
-    </div>
-    <div class="col">
-      <div class="kpi-card">
-        <div class="kpi-label">{{ get_translation('sim.beer.play.inventory', beer_fallbacks['sim.beer.play.inventory']) }}</div>
-        <div class="kpi-value">{{ inventory }}</div>
-      </div>
-    </div>
-    <div class="col">
-      <div class="kpi-card">
-        <div class="kpi-label">{{ get_translation('sim.beer.play.backlog', beer_fallbacks['sim.beer.play.backlog']) }}</div>
-        <div class="kpi-value">{{ backlog }}</div>
-      </div>
-    </div>
-    <div class="col">
-      <div class="kpi-card">
-        <div class="kpi-label">{{ get_translation('sim.beer.play.last_inbound', beer_fallbacks['sim.beer.play.last_inbound']) }}</div>
-        <div class="kpi-value">{{ last_inbound }}</div>
-      </div>
-    </div>
+  <div id="waiting-alert" class="alert alert-info {% if not already_submitted %}d-none{% endif %}" role="status">
+    {{ get_translation('sim.beer.play.waiting', beer_fallbacks['sim.beer.play.waiting']) }}
+    {% if already_submitted and submitted_qty is not none %}({{ submitted_qty }}){% endif %}
   </div>
 
-  <!-- Order entry -->
-  <section class="card border-0 shadow-sm mb-4">
-    <div class="card-body">
-      <h2 class="h5 mb-3">
-        {{ get_translation('sim.beer.play.orders_placed', beer_fallbacks['sim.beer.play.orders_placed']) }} —
-        {{ get_translation('sim.beer.common.round', beer_fallbacks['sim.beer.common.round']) }} {{ current_round }}
-      </h2>
+  <section class="mb-4" aria-labelledby="board-heading">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+      <h2 class="h5 mb-0" id="board-heading">{{ get_translation('sim.beer.board.title', beer_fallbacks['sim.beer.board.title']) }}</h2>
+      <span class="small text-muted">
+        {{ get_translation('sim.beer.play.current_round', beer_fallbacks['sim.beer.play.current_round']) }}:
+        <strong>{{ board.get('round_no') or current_round }}</strong>
+      </span>
+    </div>
 
-      <div id="waiting-alert" class="alert alert-info {% if not already_submitted %}d-none{% endif %}" role="status">
-        {{ get_translation('sim.beer.play.waiting', beer_fallbacks['sim.beer.play.waiting']) }}
-        {% if already_submitted and submitted_qty is not none %}
-        ({{ submitted_qty }})
-        {% endif %}
-      </div>
+    <div id="participant-board" class="beer-board-flow" aria-live="polite">
+      {% for role_name in roles %}
+        {% set role_data = team_roles.get(role_name, {}) %}
+        {% set is_own = role_name == own_role %}
+        {% if role_name == 'Factory' %}<div class="beer-factory-group">{% endif %}
+        <article class="beer-role-col" data-role="{{ role_name }}">
+          <div class="card beer-role-card {% if is_own %}beer-own-role{% endif %}">
+            <div class="card-body p-3">
+              <div class="beer-role-title">
+                <span>{{ role_title(role_name) }}</span>
+                {% if is_own %}
+                <span class="badge bg-primary beer-own-badge">{{ get_translation('sim.beer.board.your_role', beer_fallbacks['sim.beer.board.your_role']) }}</span>
+                {% endif %}
+              </div>
 
-      {% if can_order %}
-      <form id="order-form" class="row g-2 align-items-end" novalidate>
-        <div class="col-12 col-sm-5 col-md-4">
-          <label class="form-label" for="order-qty">
-            {{ get_translation('sim.beer.form.order_qty', beer_fallbacks['sim.beer.form.order_qty']) }}
-          </label>
-          <input type="number" class="form-control" id="order-qty" name="order_qty"
-                 min="0" step="1" required placeholder="{{ get_translation('sim.beer.form.order_placeholder', beer_fallbacks['sim.beer.form.order_placeholder']) }}"
-                 {% if already_submitted %}disabled{% endif %}>
+              {% if role_name == 'Retailer' %}
+              <div class="beer-demand-card {% if is_shock_round %}beer-shock-flash{% endif %}" data-demand-card>
+                <div class="beer-demand-label">{{ get_translation('sim.beer.board.customer_demand', beer_fallbacks['sim.beer.board.customer_demand']) }}</div>
+                <div class="beer-demand-value">{{ customer_demand }}</div>
+                {% if is_shock_round %}
+                <div class="small fw-semibold text-danger">{{ get_translation('sim.beer.board.shock_demand', beer_fallbacks['sim.beer.board.shock_demand']) }}</div>
+                {% endif %}
+              </div>
+              {% endif %}
+
+              <div class="beer-stat-box {% if is_own %}{% if (role_data.get('inventory', 0)|float) > 0 %}beer-inv-positive{% else %}beer-inv-zero{% endif %}{% else %}beer-value-hidden{% endif %}" data-inventory-box>
+                <div class="beer-stat-label">{{ get_translation('sim.beer.board.inventory', beer_fallbacks['sim.beer.board.inventory']) }}</div>
+                <div class="beer-stat-value">{% if is_own and not role_data.get('hidden', False) %}{{ role_data.get('inventory', 0) }}{% else %}?{% endif %}</div>
+              </div>
+
+              <div class="beer-stat-box {% if is_own %}beer-backlog-box{% else %}beer-value-hidden{% endif %}" data-backlog-box>
+                <div class="beer-stat-label">{{ get_translation('sim.beer.board.backlog', beer_fallbacks['sim.beer.board.backlog']) }}</div>
+                <div class="beer-stat-value">{% if is_own and not role_data.get('hidden', False) %}{{ role_data.get('backlog', 0) }}{% else %}?{% endif %}</div>
+              </div>
+
+              {% set to_next = role_data.get('in_transit_to_next') or {} %}
+              {% set from_prev = role_data.get('in_transit_from_prev') or {} %}
+              {% set to_next_val = transit_value(to_next) %}
+              {% set from_prev_val = transit_value(from_prev) %}
+              <div class="beer-transit-lines">
+                <div class="beer-transit-row">
+                  {{ get_translation('sim.beer.board.in_transit_to_next', beer_fallbacks['sim.beer.board.in_transit_to_next']).replace('{n}', to_next_val|string) }}
+                </div>
+                <div class="beer-transit-row">
+                  {{ get_translation('sim.beer.board.in_transit_from_prev', beer_fallbacks['sim.beer.board.in_transit_from_prev']).replace('{n}', from_prev_val|string) }}
+                </div>
+              </div>
+
+              {% if is_own and role_name != 'Factory' %}
+                {% if can_submit_window %}
+                <form id="order-form" class="beer-order-form" novalidate>
+                  <label class="form-label" for="order-qty">
+                    {{ get_translation('sim.beer.form.order_qty', beer_fallbacks['sim.beer.form.order_qty']) }}
+                  </label>
+                  <div class="input-group input-group-sm">
+                    <input type="number" class="form-control" id="order-qty" name="order_qty"
+                           min="0" step="1" required
+                           placeholder="{{ get_translation('sim.beer.form.order_placeholder', beer_fallbacks['sim.beer.form.order_placeholder']) }}"
+                           value="{{ submitted_qty if submitted_qty is not none else '' }}"
+                           {% if submitted_now %}disabled{% endif %}>
+                    <button type="submit" class="btn btn-primary" id="submit-order" {% if submitted_now %}disabled{% endif %}>
+                      {{ get_translation('sim.beer.actions.submit_order', beer_fallbacks['sim.beer.actions.submit_order']) }}
+                    </button>
+                  </div>
+                </form>
+                {% else %}
+                <div class="alert alert-secondary py-2 px-2 small mb-0" role="status">
+                  {% if status_key == 'completed' %}
+                    {{ get_translation('sim.beer.status.completed', beer_fallbacks['sim.beer.status.completed']) }}
+                  {% else %}
+                    {{ get_translation('sim.beer.play.session_not_running', beer_fallbacks['sim.beer.play.session_not_running']) }}
+                  {% endif %}
+                </div>
+                {% endif %}
+              {% endif %}
+            </div>
+          </div>
+        </article>
+
+        {% if role_name == 'Factory' %}
+        <div class="beer-production-panel">
+          <div class="card border-0 shadow-sm h-100">
+            <div class="card-body">
+              <div class="beer-role-title mb-2">{{ get_translation('sim.beer.board.production', beer_fallbacks['sim.beer.board.production']) }}</div>
+              {% set prod_display = factory_prod if factory_prod is not none else '?' %}
+              <div class="beer-production-indicator" id="factory-production-indicator">
+                {{ get_translation('sim.beer.board.factory_produces', beer_fallbacks['sim.beer.board.factory_produces']).replace('{n}', prod_display|string) }}
+              </div>
+              {% if own_role == 'Factory' %}
+                {% if can_submit_window %}
+                <form id="production-form" class="beer-order-form" novalidate>
+                  <label class="form-label" for="production-qty">
+                    {{ get_translation('sim.beer.board.production', beer_fallbacks['sim.beer.board.production']) }}
+                  </label>
+                  <div class="input-group input-group-sm">
+                    <input type="number" class="form-control" id="production-qty" name="production_qty"
+                           min="0" step="1" required
+                           value="{{ submitted_qty if submitted_qty is not none else '' }}"
+                           {% if submitted_now %}disabled{% endif %}>
+                    <button type="submit" class="btn btn-primary" id="submit-production" {% if submitted_now %}disabled{% endif %}>
+                      {{ get_translation('sim.beer.actions.submit_order', beer_fallbacks['sim.beer.actions.submit_order']) }}
+                    </button>
+                  </div>
+                </form>
+                {% else %}
+                <div class="alert alert-secondary py-2 px-2 small mb-0" role="status">
+                  {% if status_key == 'completed' %}
+                    {{ get_translation('sim.beer.status.completed', beer_fallbacks['sim.beer.status.completed']) }}
+                  {% else %}
+                    {{ get_translation('sim.beer.play.session_not_running', beer_fallbacks['sim.beer.play.session_not_running']) }}
+                  {% endif %}
+                </div>
+                {% endif %}
+              {% else %}
+              <div class="small text-muted">
+                {{ get_translation('sim.beer.board.only_own_role', beer_fallbacks['sim.beer.board.only_own_role']).replace('{role}', role_title('Factory')) }}
+              </div>
+              {% endif %}
+            </div>
+          </div>
         </div>
-        <div class="col-12 col-sm-auto">
-          <button type="submit" class="btn btn-primary" id="submit-order" {% if already_submitted %}disabled{% endif %}>
-            {{ get_translation('sim.beer.actions.submit_order', beer_fallbacks['sim.beer.actions.submit_order']) }}
-          </button>
         </div>
-      </form>
-      {% else %}
-      <div class="alert alert-secondary mb-0" role="status">
-        {% if status_key == 'completed' %}
-          {{ get_translation('sim.beer.status.completed', beer_fallbacks['sim.beer.status.completed']) }}
-        {% else %}
-          {{ get_translation('sim.beer.play.session_not_running', beer_fallbacks['sim.beer.play.session_not_running']) }}
+        {% elif not loop.last %}
+          {% set gap = pipes[loop.index0] if pipes and loop.index0 < pipes|length else {} %}
+          {% set shipments = gap.get('shipments') or {} %}
+          {% set orders = gap.get('orders') or {} %}
+          {% set ship_val = transit_value(shipments) %}
+          {% set order_val = transit_value(orders) %}
+          <div class="beer-gap" data-left="{{ gap.get('left', role_name) }}" data-right="{{ gap.get('right', roles[loop.index0 + 1]) }}">
+            <div class="beer-pipe beer-pipe-ship {% if not shipments.get('visible', True) or shipments.get('hidden', False) %}beer-pipe-hidden{% endif %}">
+              <span class="beer-pipe-label">
+                {{ get_translation('sim.beer.board.shipments', beer_fallbacks['sim.beer.board.shipments']) }}
+                <span class="beer-arrow beer-arrow-ltr" aria-hidden="true">→</span>
+                <span class="beer-arrow beer-arrow-rtl" aria-hidden="true">←</span>
+              </span>
+              <span class="beer-pipe-qty">{{ ship_val }} {{ get_translation('sim.beer.board.units', beer_fallbacks['sim.beer.board.units']) }}</span>
+              {% if ship_val != '?' and (shipments.get('eta_rounds') is not none) %}
+              <small>{{ arrives_pattern.replace('{rounds}', shipments.get('eta_rounds')|string) }}</small>
+              {% endif %}
+            </div>
+            <div class="beer-pipe beer-pipe-order {% if not orders.get('visible', True) or orders.get('hidden', False) %}beer-pipe-hidden{% endif %}">
+              <span class="beer-pipe-label">
+                <span class="beer-arrow beer-arrow-ltr" aria-hidden="true">←</span>
+                <span class="beer-arrow beer-arrow-rtl" aria-hidden="true">→</span>
+                {{ get_translation('sim.beer.board.orders', beer_fallbacks['sim.beer.board.orders']) }}
+              </span>
+              <span class="beer-pipe-qty">{{ order_val }} {{ get_translation('sim.beer.board.units', beer_fallbacks['sim.beer.board.units']) }}</span>
+              {% if order_val != '?' and (orders.get('eta_rounds') is not none) %}
+              <small>{{ arrives_pattern.replace('{rounds}', orders.get('eta_rounds')|string) }}</small>
+              {% endif %}
+            </div>
+          </div>
         {% endif %}
-      </div>
-      {% endif %}
+      {% endfor %}
     </div>
   </section>
 
-  <!-- My history -->
   <section class="card border-0 shadow-sm">
     <div class="card-body">
-      <h2 class="h5 mb-3">{{ get_translation('sim.beer.play.history', beer_fallbacks['sim.beer.play.history']) }}</h2>
+      <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <h2 class="h5 mb-0">{{ get_translation('sim.beer.board.my_history', beer_fallbacks['sim.beer.board.my_history']) }}</h2>
+        <div class="beer-history-cumulative">
+          {{ get_translation('sim.beer.board.my_cumulative_cost', beer_fallbacks['sim.beer.board.my_cumulative_cost']) }}:
+          <strong id="my-cumulative-cost">{{ '%.2f'|format(cumulative_cost or 0) }}</strong>
+        </div>
+      </div>
       <div class="table-sticky-wrap">
         <table class="table table-striped table-hover align-middle table-sticky" id="play-history-table">
           <thead>
             <tr>
               <th scope="col">{{ get_translation('sim.beer.play.round', beer_fallbacks['sim.beer.play.round']) }}</th>
               <th scope="col">{{ get_translation('sim.beer.play.order', beer_fallbacks['sim.beer.play.order']) }}</th>
-              <th scope="col">{{ get_translation('sim.beer.play.inventory', beer_fallbacks['sim.beer.play.inventory']) }}</th>
-              <th scope="col">{{ get_translation('sim.beer.play.backlog', beer_fallbacks['sim.beer.play.backlog']) }}</th>
+              <th scope="col">{{ get_translation('sim.beer.board.inventory', beer_fallbacks['sim.beer.board.inventory']) }}</th>
+              <th scope="col">{{ get_translation('sim.beer.board.backlog', beer_fallbacks['sim.beer.board.backlog']) }}</th>
               <th scope="col">{{ get_translation('sim.beer.play.cost', beer_fallbacks['sim.beer.play.cost']) }}</th>
             </tr>
           </thead>
-          <tbody>
-            {% if history %}
-              {% for row in history %}
+          <tbody id="play-history-body">
+            {% if team_history %}
+              {% for row in team_history %}
               <tr>
                 <td>{{ row.round }}</td>
                 <td>{{ row.order }}</td>
@@ -170,7 +293,10 @@
   'round_no': decision_round,
   'status': status,
   'already_submitted': already_submitted,
-  'decision_url': url_for('beer_game_api.submit_decision', session_id=session_id, round_no=decision_round)
+  'submitted_qty': submitted_qty,
+  'decision_url': url_for('beer_game_api.submit_decision', session_id=session_id, round_no=decision_round),
+  'board_url': url_for('beer_game_api.get_session_board', session_id=session_id),
+  'board': board_data
 }|tojson }}</script>
 {% endblock %}
 
@@ -180,18 +306,38 @@
   'use strict';
 
   const trans = {{ play_trans|tojson }};
-  const fallbacks = trans;
   const playData = JSON.parse(
     document.getElementById('beer-play-data').textContent || '{}'
   );
-  const form = document.getElementById('order-form');
-  const qtyInput = document.getElementById('order-qty');
-  const submitButton = document.getElementById('submit-order');
-  const waitingAlert = document.getElementById('waiting-alert');
+  const playRoot = document.getElementById('beer-play');
+  const boardRoot = document.getElementById('participant-board');
+  const historyBody = document.getElementById('play-history-body');
+  const cumulativeEl = document.getElementById('my-cumulative-cost');
   const playAlert = document.getElementById('play-alert');
+  const waitingAlert = document.getElementById('waiting-alert');
+  const boardUrl = playRoot.dataset.boardUrl;
+  const state = {board: playData.board || {}};
 
   function t(key, fallback) {
-    return trans[key] || fallbacks[key] || fallback || key;
+    return trans[key] || fallback || key;
+  }
+
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? '' : value).replace(/[&<>"']/g, function (ch) {
+      return ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[ch];
+    });
+  }
+
+  function fill(pattern, vars) {
+    let text = String(pattern || '');
+    Object.keys(vars || {}).forEach(function (key) {
+      text = text.replace('{' + key + '}', String(vars[key]));
+    });
+    return text;
+  }
+
+  function roleTitle(role) {
+    return t('sim.beer.role.' + String(role || '').toLowerCase(), role);
   }
 
   function showAlert(message, isError) {
@@ -205,64 +351,378 @@
     if (playAlert) playAlert.classList.add('d-none');
   }
 
-  function disableOrdering() {
-    if (qtyInput) qtyInput.disabled = true;
-    if (submitButton) submitButton.disabled = true;
+  function transitHidden(transit) {
+    return !transit || transit.visible === false || transit.hidden === true || transit.total === null || transit.total === undefined;
   }
 
-  if (form) {
-    form.addEventListener('submit', async function (event) {
+  function transitValue(transit) {
+    return transitHidden(transit) ? '?' : escapeHtml(transit.total);
+  }
+
+  function transitEta(transit) {
+    if (transitHidden(transit)) return '';
+    if (!Number(transit.total) || transit.eta_rounds === null || transit.eta_rounds === undefined) return '';
+    return fill(
+      t('sim.beer.board.arrives_in', 'arrives in {rounds} rounds'),
+      {rounds: transit.eta_rounds}
+    );
+  }
+
+  function canSubmitForBoard(board) {
+    const statusKey = String((board && board.status) || playData.status || '').toLowerCase();
+    const current = Number((board && board.current_round) || playData.round_no || 0);
+    return statusKey === 'running' && current > 0;
+  }
+
+  function ownRole() {
+    return state.board.viewer_role || playData.role;
+  }
+
+  function buildGapHtml(gap) {
+    const shipments = (gap && gap.shipments) || {};
+    const orders = (gap && gap.orders) || {};
+    const shipVal = transitValue(shipments);
+    const orderVal = transitValue(orders);
+    const shipEta = transitEta(shipments);
+    const orderEta = transitEta(orders);
+    const units = escapeHtml(t('sim.beer.board.units', 'units'));
+    return '<div class="beer-gap" data-left="' + escapeHtml((gap && gap.left) || '') + '" data-right="' + escapeHtml((gap && gap.right) || '') + '">' +
+      '<div class="beer-pipe beer-pipe-ship ' + (transitHidden(shipments) ? 'beer-pipe-hidden' : '') + '">' +
+        '<span class="beer-pipe-label">' + escapeHtml(t('sim.beer.board.shipments', 'Shipments')) +
+          ' <span class="beer-arrow beer-arrow-ltr" aria-hidden="true">→</span>' +
+          '<span class="beer-arrow beer-arrow-rtl" aria-hidden="true">←</span></span>' +
+        '<span class="beer-pipe-qty">' + shipVal + ' ' + units + '</span>' +
+        (shipEta ? '<small>' + escapeHtml(shipEta) + '</small>' : '') +
+      '</div>' +
+      '<div class="beer-pipe beer-pipe-order ' + (transitHidden(orders) ? 'beer-pipe-hidden' : '') + '">' +
+        '<span class="beer-pipe-label"><span class="beer-arrow beer-arrow-ltr" aria-hidden="true">←</span>' +
+          '<span class="beer-arrow beer-arrow-rtl" aria-hidden="true">→</span> ' +
+          escapeHtml(t('sim.beer.board.orders', 'Orders')) + '</span>' +
+        '<span class="beer-pipe-qty">' + orderVal + ' ' + units + '</span>' +
+        (orderEta ? '<small>' + escapeHtml(orderEta) + '</small>' : '') +
+      '</div>' +
+    '</div>';
+  }
+
+  function buildRoleCardHtml(role, data, board, team, canSubmit) {
+    const isOwn = role === ownRole();
+    const roleData = data || {};
+    const known = isOwn && roleData.inventory_known !== false && roleData.hidden !== true;
+    const inventory = known ? Number(roleData.inventory || 0) : null;
+    const backlog = known ? Number(roleData.backlog || 0) : null;
+    const invClass = isOwn
+      ? (known && inventory > 0 ? 'beer-inv-positive' : 'beer-inv-zero')
+      : 'beer-value-hidden';
+    const backlogRowClass = isOwn ? 'beer-backlog-box' : 'beer-value-hidden';
+    const invText = known ? escapeHtml(roleData.inventory) : '?';
+    const backlogText = known ? escapeHtml(roleData.backlog) : '?';
+    const submitted = roleData.submitted === true;
+    const submittedQty = roleData.order !== null && roleData.order !== undefined
+      ? roleData.order
+      : (playData.already_submitted ? playData.submitted_qty : '');
+    const toNext = roleData.in_transit_to_next || {};
+    const fromPrev = roleData.in_transit_from_prev || {};
+    const toNextText = fill(
+      t('sim.beer.board.in_transit_to_next', 'In transit to next role: {n} units'),
+      {n: transitValue(toNext)}
+    );
+    const fromPrevText = fill(
+      t('sim.beer.board.in_transit_from_prev', 'In transit from previous role: {n} units'),
+      {n: transitValue(fromPrev)}
+    );
+    let demandHtml = '';
+    if (role === 'Retailer') {
+      const shock = board && board.is_shock_round;
+      demandHtml = '<div class="beer-demand-card ' + (shock ? 'beer-shock-flash' : '') + '" data-demand-card>' +
+        '<div class="beer-demand-label">' + escapeHtml(t('sim.beer.board.customer_demand', 'Customer demand')) + '</div>' +
+        '<div class="beer-demand-value">' + escapeHtml((board || {}).customer_demand !== undefined ? board.customer_demand : 0) + '</div>' +
+        (shock ? '<div class="small fw-semibold text-danger">' + escapeHtml(t('sim.beer.board.shock_demand', 'Demand shock')) + '</div>' : '') +
+      '</div>';
+    }
+    let actionHtml = '';
+    if (isOwn && role !== 'Factory') {
+      if (canSubmit) {
+        const disabled = submitted ? ' disabled' : '';
+        actionHtml = '<form id="order-form" class="beer-order-form" novalidate>' +
+          '<label class="form-label" for="order-qty">' + escapeHtml(t('sim.beer.form.order_qty', 'Order quantity')) + '</label>' +
+          '<div class="input-group input-group-sm">' +
+            '<input type="number" class="form-control" id="order-qty" name="order_qty" min="0" step="1" required ' +
+              'placeholder="' + escapeHtml(t('sim.beer.form.order_placeholder', 'Enter order quantity')) + '" ' +
+              'value="' + escapeHtml(submittedQty) + '"' + disabled + '>' +
+            '<button type="submit" class="btn btn-primary" id="submit-order"' + disabled + '>' +
+              escapeHtml(t('sim.beer.actions.submit_order', 'Submit order')) +
+            '</button>' +
+          '</div>' +
+        '</form>';
+      } else {
+        const key = String((board && board.status) || '').toLowerCase() === 'completed'
+          ? 'sim.beer.status.completed'
+          : 'sim.beer.play.session_not_running';
+        const fallback = key === 'sim.beer.status.completed' ? 'Completed' : 'Session is not running';
+        actionHtml = '<div class="alert alert-secondary py-2 px-2 small mb-0" role="status">' +
+          escapeHtml(t(key, fallback)) + '</div>';
+      }
+    }
+    return '<article class="beer-role-col" data-role="' + escapeHtml(role) + '">' +
+      '<div class="card beer-role-card ' + (isOwn ? 'beer-own-role' : '') + '">' +
+        '<div class="card-body p-3">' +
+          '<div class="beer-role-title"><span>' + escapeHtml(roleTitle(role)) + '</span>' +
+            (isOwn ? '<span class="badge bg-primary beer-own-badge">' + escapeHtml(t('sim.beer.board.your_role', 'Your role')) + '</span>' : '') +
+          '</div>' +
+          demandHtml +
+          '<div class="beer-stat-box ' + invClass + '" data-inventory-box>' +
+            '<div class="beer-stat-label">' + escapeHtml(t('sim.beer.board.inventory', 'Inventory')) + '</div>' +
+            '<div class="beer-stat-value">' + invText + '</div>' +
+          '</div>' +
+          '<div class="beer-stat-box ' + backlogRowClass + '" data-backlog-box>' +
+            '<div class="beer-stat-label">' + escapeHtml(t('sim.beer.board.backlog', 'Backlog')) + '</div>' +
+            '<div class="beer-stat-value">' + backlogText + '</div>' +
+          '</div>' +
+          '<div class="beer-transit-lines">' +
+            '<div class="beer-transit-row">' + escapeHtml(toNextText) + '</div>' +
+            '<div class="beer-transit-row">' + escapeHtml(fromPrevText) + '</div>' +
+          '</div>' +
+          actionHtml +
+        '</div>' +
+      '</div>' +
+    '</article>';
+  }
+
+  function buildProductionHtml(board, team, canSubmit) {
+    const own = ownRole();
+    const factory = (team && team.roles && team.roles.Factory) || {};
+    const prodValue = (own === 'Factory' && team && team.factory_production_per_round !== null && team.factory_production_per_round !== undefined)
+      ? team.factory_production_per_round
+      : '?';
+    const indicator = fill(
+      t('sim.beer.board.factory_produces', 'Factory produces {n} units per round'),
+      {n: prodValue}
+    );
+    let body = '<div class="beer-production-indicator" id="factory-production-indicator">' + escapeHtml(indicator) + '</div>';
+    if (own === 'Factory') {
+      if (canSubmit) {
+        const submitted = factory.submitted === true;
+        const disabled = submitted ? ' disabled' : '';
+        const qty = factory.order !== null && factory.order !== undefined
+          ? factory.order
+          : (playData.already_submitted ? playData.submitted_qty : '');
+        body += '<form id="production-form" class="beer-order-form" novalidate>' +
+          '<label class="form-label" for="production-qty">' + escapeHtml(t('sim.beer.board.production', 'Production')) + '</label>' +
+          '<div class="input-group input-group-sm">' +
+            '<input type="number" class="form-control" id="production-qty" name="production_qty" min="0" step="1" required ' +
+              'value="' + escapeHtml(qty) + '"' + disabled + '>' +
+            '<button type="submit" class="btn btn-primary" id="submit-production"' + disabled + '>' +
+              escapeHtml(t('sim.beer.actions.submit_order', 'Submit order')) +
+            '</button>' +
+          '</div>' +
+        '</form>';
+      } else {
+        const key = String((board && board.status) || '').toLowerCase() === 'completed'
+          ? 'sim.beer.status.completed'
+          : 'sim.beer.play.session_not_running';
+        const fallback = key === 'sim.beer.status.completed' ? 'Completed' : 'Session is not running';
+        body += '<div class="alert alert-secondary py-2 px-2 small mb-0" role="status">' +
+          escapeHtml(t(key, fallback)) + '</div>';
+      }
+    } else {
+      body += '<div class="small text-muted">' + escapeHtml(
+        fill(t('sim.beer.board.only_own_role', 'Only the {role} can submit this decision'), {role: roleTitle('Factory')})
+      ) + '</div>';
+    }
+    return '<div class="beer-production-panel"><div class="card border-0 shadow-sm h-100"><div class="card-body">' +
+      '<div class="beer-role-title mb-2">' + escapeHtml(t('sim.beer.board.production', 'Production')) + '</div>' +
+      body +
+    '</div></div></div>';
+  }
+
+  function renderBoard(board) {
+    if (!boardRoot || !board) return;
+    const signature = JSON.stringify(board);
+    if (state.boardSignature === signature) return;
+    const draftValues = {};
+    const activeId = document.activeElement && document.activeElement.id ? document.activeElement.id : null;
+    ['order-qty', 'production-qty'].forEach(function (id) {
+      const el = document.getElementById(id);
+      if (el && !el.disabled) draftValues[id] = el.value;
+    });
+    state.board = board;
+    state.boardSignature = signature;
+    const roles = board.roles || ['Retailer', 'Wholesaler', 'Distributor', 'Factory'];
+    const team = (board.teams || [])[0] || {};
+    const roleMap = team.roles || {};
+    const pipes = team.pipes || [];
+    const canSubmit = canSubmitForBoard(board);
+    const parts = [];
+    roles.forEach(function (role, index) {
+      const card = buildRoleCardHtml(role, roleMap[role] || {}, board, team, canSubmit);
+      if (role === 'Factory') {
+        parts.push('<div class="beer-factory-group">' + card + buildProductionHtml(board, team, canSubmit) + '</div>');
+      } else {
+        parts.push(card);
+        if (index < roles.length - 1) {
+          parts.push(buildGapHtml(pipes[index] || {}));
+        }
+      }
+    });
+    boardRoot.innerHTML = parts.join('');
+    Object.keys(draftValues).forEach(function (id) {
+      const el = document.getElementById(id);
+      if (el && !el.disabled) el.value = draftValues[id];
+    });
+    if (activeId) {
+      const activeEl = document.getElementById(activeId);
+      if (activeEl && !activeEl.disabled && typeof activeEl.focus === 'function') {
+        activeEl.focus();
+      }
+    }
+
+    const roundEl = document.getElementById('play-round-text');
+    if (roundEl) {
+      const total = board.total_rounds ? ' / ' + board.total_rounds : '';
+      roundEl.textContent = t('sim.beer.common.round', 'Round') + ' ' + (board.round_no || board.current_round || '') + total;
+    }
+    const badge = document.getElementById('play-status-badge');
+    if (badge) {
+      const key = String(board.status || 'Draft').toLowerCase();
+      badge.className = 'badge ' + (key === 'running' ? 'bg-success' : (key === 'paused' ? 'bg-warning text-dark' : (key === 'completed' ? 'bg-primary' : 'bg-secondary')));
+      badge.textContent = t('sim.beer.status.' + key, board.status || 'Draft');
+    }
+    const own = roleMap[ownRole()] || {};
+    if (waitingAlert) {
+      waitingAlert.classList.toggle('d-none', own.submitted !== true);
+      if (own.submitted === true) {
+        waitingAlert.textContent = t('sim.beer.play.waiting', 'Waiting for facilitator to compute round') +
+          (own.order !== null && own.order !== undefined ? ' (' + own.order + ')' : '');
+      }
+    }
+  }
+
+  function renderHistory(team) {
+    if (!historyBody) return;
+    const rows = (team && team.history) || [];
+    if (!rows.length) {
+      historyBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">' +
+        escapeHtml(t('sim.beer.play.no_history', 'No history yet')) + '</td></tr>';
+    } else {
+      historyBody.innerHTML = rows.map(function (row) {
+        return '<tr>' +
+          '<td>' + escapeHtml(row.round) + '</td>' +
+          '<td>' + escapeHtml(row.order) + '</td>' +
+          '<td>' + escapeHtml(row.inventory) + '</td>' +
+          '<td>' + escapeHtml(row.backlog) + '</td>' +
+          '<td>' + escapeHtml(Number(row.cost || 0).toFixed(2)) + '</td>' +
+        '</tr>';
+      }).join('');
+    }
+    if (cumulativeEl) {
+      cumulativeEl.textContent = Number((team && team.cumulative_cost) || 0).toFixed(2);
+    }
+  }
+
+  async function readJson(response) {
+    let data = {};
+    try {
+      data = await response.json();
+    } catch (err) {
+      data = {};
+    }
+    if (!response.ok || data.ok === false) {
+      throw new Error(data.error || ('HTTP ' + response.status));
+    }
+    return data;
+  }
+
+  async function refreshBoard(showErrors) {
+    try {
+      const url = boardUrl + '?role=' + encodeURIComponent(playData.role) +
+        '&team_id=' + encodeURIComponent(playData.team_id || '');
+      const response = await fetch(url, {credentials: 'same-origin'});
+      const data = await readJson(response);
+      const board = data.board || data;
+      renderBoard(board);
+      const team = (board.teams || [])[0] || {};
+      renderHistory(team);
+      const own = ((team.roles || {})[ownRole()]) || {};
+      playData.already_submitted = own.submitted === true;
+    } catch (err) {
+      if (showErrors) showAlert(err.message || t('sim.beer.common.error', 'Error'), true);
+    }
+  }
+
+  async function submitDecision(orderQty) {
+    hideAlert();
+    const controls = boardRoot ? boardRoot.querySelectorAll('#order-qty, #production-qty, #submit-order, #submit-production') : [];
+    controls.forEach(function (el) { el.disabled = true; });
+    try {
+      const payload = {
+        team_id: playData.team_id,
+        role: playData.role,
+        order_qty: orderQty
+      };
+      if (playData.member_id !== null && playData.member_id !== undefined && playData.member_id !== '') {
+        payload.member_id = playData.member_id;
+      }
+      const response = await fetch(playData.decision_url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'Idempotency-Key': crypto.randomUUID()
+        },
+        body: JSON.stringify(payload)
+      });
+      await readJson(response);
+      const board = state.board || {};
+      const team = (board.teams || [])[0];
+      const own = team && team.roles && team.roles[ownRole()];
+      if (own) {
+        own.submitted = true;
+        own.order = orderQty;
+      }
+      playData.already_submitted = true;
+      showAlert(t('sim.beer.play.order_submitted', 'Order submitted'), false);
+      renderBoard(board);
+      renderHistory(team || {});
+      await refreshBoard(false);
+    } catch (err) {
+      showAlert(err.message || t('sim.beer.common.error', 'Error'), true);
+      renderBoard(state.board);
+    }
+  }
+
+  if (boardRoot) {
+    boardRoot.addEventListener('submit', function (event) {
+      const form = event.target.closest('form');
+      if (!form || (form.id !== 'order-form' && form.id !== 'production-form')) return;
       event.preventDefault();
       hideAlert();
-      const rawValue = qtyInput ? String(qtyInput.value).trim() : '';
+      const input = form.querySelector('input[type="number"]');
+      const rawValue = input ? String(input.value).trim() : '';
       const orderQty = Number(rawValue);
       if (rawValue === '' || !Number.isInteger(orderQty) || orderQty < 0) {
         showAlert(t('sim.beer.play.invalid_order', 'Enter a valid order quantity'), true);
         return;
       }
-      if (submitButton) submitButton.disabled = true;
-      if (qtyInput) qtyInput.disabled = true;
-      try {
-        const payload = {
-          team_id: playData.team_id,
-          role: playData.role,
-          order_qty: orderQty
-        };
-        if (
-          playData.member_id !== null &&
-          playData.member_id !== undefined &&
-          playData.member_id !== ''
-        ) {
-          payload.member_id = playData.member_id;
-        }
-        const response = await fetch(playData.decision_url, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'Content-Type': 'application/json',
-            'Idempotency-Key': crypto.randomUUID()
-          },
-          body: JSON.stringify(payload)
-        });
-        let data = {};
-        try {
-          data = await response.json();
-        } catch (err) {
-          data = {};
-        }
-        if (!response.ok || data.ok === false) {
-          throw new Error(data.error || ('HTTP ' + response.status));
-        }
-        if (waitingAlert) waitingAlert.classList.remove('d-none');
-        showAlert(t('sim.beer.play.order_submitted', 'Order submitted'), false);
-        disableOrdering();
-      } catch (err) {
-        showAlert(err.message || t('sim.beer.common.error', 'Error'), true);
-        if (qtyInput) qtyInput.disabled = false;
-        if (submitButton) submitButton.disabled = false;
+      submitDecision(orderQty);
+    });
+    boardRoot.addEventListener('input', function (event) {
+      if (!event.target) return;
+      if (event.target.id === 'order-qty') {
+        const production = document.getElementById('production-qty');
+        if (production) production.value = event.target.value;
+      } else if (event.target.id === 'production-qty') {
+        const order = document.getElementById('order-qty');
+        if (order) order.value = event.target.value;
       }
     });
   }
+
+  renderBoard(state.board);
+  renderHistory((state.board.teams || [])[0] || {});
+
+  window.setInterval(function () {
+    refreshBoard(false);
+  }, 5000);
 })();
 </script>
 {% endblock %}
